@@ -1,6 +1,6 @@
 # GPT
 
-A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings),
+A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix),
 pretrained on a token corpus. It starts on TinyStories (about 5.9M parameters with the defaults) and is built to scale to
 FineWeb-Edu: the corpus is stored as token shards, and SFT, DPO and GRPO will be further stages of this project, each
 starting from the previous stage's checkpoint.
@@ -45,7 +45,7 @@ matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss
 comparable across tokenizers), `val/tokens_seen` and `val/flops` (the totals again, logged with the validation metrics so they can be the x-axis of a `val/` plot), and a text sample at every validation (`samples`), plus the shared `lr-`, `perf/` and
 `stats/` groups. There is no test split in these corpora: validation picks the checkpoint and is the final score. The validation set is
 `--val-tokens` tokens (2M) of evenly spaced windows, the same in every run whatever the micro-batch, so runs are comparable. The
-run's config in W&B also has `n_params`, `n_params_body` (outside the tied embedding), `flops_per_token` and `peak_lr`.
+run's config in W&B also has `n_params`, `n_params_body` (outside the embedding), `flops_per_token` and `peak_lr`.
 
 Files:
 - `cli.py`: the one entry point; each command is a short function.

@@ -132,6 +132,17 @@ class GPTTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(**{**cfg, "global_layers": "4"})
 
+    def test_untied_embeddings_have_their_own_output_matrix_and_count_in_n_params(self):
+        tied, untied = (Config(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8, tie_embeddings=t) for t in (True, False))
+        self.assertEqual(untied.n_params - tied.n_params, 8 * 16)
+        for cfg in (tied, untied):
+            model = Llama(cfg)
+            self.assertEqual(sum(p.numel() for p in model.parameters()), cfg.n_params)
+            self.assertIs(model.classifier_weight is model.tok_emb.weight, cfg.tie_embeddings)
+            idx = torch.randint(0, 8, (2, 8))
+            model.logits(model(idx)).sum().backward()
+            self.assertIsNotNone(model.classifier_weight.grad)
+
     def test_tuning_for_token_holdout_ignores_future_losses(self):
         steps = np.array([1, 2, 3, 4])
         base = Run("early", Config(lr=0.001), steps, steps * 100, steps * 200, np.array([1.6, 1.4, 1.2, 1.1]))

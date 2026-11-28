@@ -34,6 +34,7 @@ class Config(RunConfig):
     block_size: int = 256  # context length
     multiple_of: int = 32  # the SwiGLU hidden size (about 8/3 * dim) is rounded up to a multiple of this
     ff_mult: float = 0.0  # > 0: the SwiGLU hidden size is ff_mult * dim (before rounding) instead of Llama's 8/3 * dim; 4 = a 4x MLP
+    tie_embeddings: bool = True  # the output projection shares the input embedding; off = its own vocab x dim matrix (one more embedding's worth of parameters)
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     doc_mask: bool = False  # attention stays inside a document (FlexAttention); off = plain causal attention (flash)
@@ -99,14 +100,14 @@ class Config(RunConfig):
 
     @property
     def n_params_body(self) -> int:
-        """Parameters outside the (tied) token embedding: the blocks and the final norm."""
+        """Parameters outside the token embedding (and the untied output matrix): the blocks and the final norm."""
         d, h = self.dim, self.hidden_dim
         return self.n_layers * (4 * d * d + 3 * d * h + 2 * d) + d
 
     @property
     def n_params(self) -> int:
-        """All parameters; the tied embedding counts once."""
-        return self.n_params_body + self.vocab_size * self.dim
+        """All parameters; a tied embedding counts once, an untied output matrix is a second one."""
+        return self.n_params_body + (1 if self.tie_embeddings else 2) * self.vocab_size * self.dim
 
     @property
     def n_heads(self) -> int:

@@ -1,4 +1,4 @@
-"""A Llama-style decoder: pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied input/output embedding.
+"""A Llama-style decoder: pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied input/output embedding (untied with `tie_embeddings=False`).
 
 Attention is `F.scaled_dot_product_attention`, which runs FlashAttention on CUDA in bf16. With `doc_mask` a token only
 sees its own document and attention goes through FlexAttention instead (a BlockMask skips what the mask rules out). With
@@ -109,6 +109,7 @@ class Llama(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layers))
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
         cos, sin = rope_tables(cfg.dim // cfg.n_heads, cfg.block_size, cfg.rope_theta)
@@ -126,8 +127,8 @@ class Llama(nn.Module):
 
     @property
     def classifier_weight(self) -> torch.Tensor:
-        """(vocab, dim) output projection, tied to the input embedding."""
-        return self.tok_emb.weight
+        """(vocab, dim) output projection: the input embedding when tied, else its own `lm_head`."""
+        return self.tok_emb.weight if self.lm_head is None else self.lm_head.weight
 
     def logits(self, h: torch.Tensor) -> torch.Tensor:
         return F.linear(h, self.classifier_weight)
