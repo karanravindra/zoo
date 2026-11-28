@@ -137,6 +137,7 @@ class PrepareConfig:
     vocab_size: int | None = None  # BPE vocabulary size, special tokens included (default: the dataset's)
     vocab_docs: int = 300_000  # training documents used to learn the BPE merges
     max_docs: int = 0  # keep only this many training documents (0 = all)
+    max_tokens: int = 0  # stop reading documents once the training split is about this many tokens, e.g. 1_000_000_000 (0 = all; with --max-docs, whichever comes first)
     shard_mb: int = 256  # megabytes of text per temporary text shard (bounds RAM while encoding)
     shard_tokens: int = 1 << 28  # tokens per token shard on disk
     force: bool = False  # rebuild even if the corpus exists

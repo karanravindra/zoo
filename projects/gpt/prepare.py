@@ -20,7 +20,7 @@ import json
 import shutil
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import islice
+from itertools import islice, takewhile
 from pathlib import Path
 
 import awkward as ak
@@ -47,6 +47,7 @@ class Source:
 
 SOURCES: dict[str, Source] = {
     "tinystories": Source("roneneldan/TinyStories", vocab_size=4096),
+    "fineweb-edu-4k": Source("HuggingFaceFW/fineweb-edu", name="sample-10BT", val_split=None, val_docs=10_000, streaming=True, vocab_size=4096),
     "fineweb-edu": Source("HuggingFaceFW/fineweb-edu", name="sample-10BT", val_split=None, val_docs=10_000, streaming=True, vocab_size=32_768),
 }
 
@@ -152,11 +153,13 @@ def build_corpus(
     vocab_docs: int,
     val_docs: int = 0,
     max_docs: int = 0,
+    max_tokens: int = 0,
     shard_bytes: int = 256 << 20,
     shard_tokens: int = 1 << 28,
 ) -> None:
     """The whole pipeline over document streams. `val=None` holds the first `val_docs` documents of `train` out as the
-    validation split. `train` is read once: its first `vocab_docs` documents also train the tokenizer."""
+    validation split. `train` is read once: its first `vocab_docs` documents also train the tokenizer. `max_tokens > 0` stops
+    reading `train` once its text should encode to about that many tokens (the rate measured on the tokenizer's documents)."""
     tmp = out / "tmp_shards"
     shutil.rmtree(tmp, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -180,6 +183,11 @@ def build_corpus(
     eot_id = special_ids[EOT]
 
     # 2) the rest of the training stream, then every split's token shards
+    if max_tokens:
+        sample = sum(len(c) for c in token_chunks(tok, splits["train"].paths, eot_id))
+        budget = int(max_tokens * splits["train"].bytes / sample)  # text bytes that encode to max_tokens, at the sample's rate
+        print(f"{sample / splits['train'].bytes:.3f} tokens/byte on the tokenizer's documents: reading {budget:,} bytes of text for {max_tokens:,} tokens")
+        train = takewhile(lambda _: splits["train"].bytes < budget, train)  # `add` updates `bytes` after every document
     splits["train"].add(train)
     for split, text in splits.items():
         write_token_corpus(
@@ -224,6 +232,7 @@ def prepare_corpus(cfg: PrepareConfig) -> None:
             vocab_docs=cfg.vocab_docs,
             val_docs=source.val_docs,
             max_docs=cfg.max_docs,
+            max_tokens=cfg.max_tokens,
             shard_bytes=cfg.shard_mb << 20,
             shard_tokens=cfg.shard_tokens,
         )
