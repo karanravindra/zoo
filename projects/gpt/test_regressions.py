@@ -112,6 +112,26 @@ class GPTTests(unittest.TestCase):
                     step = model(idx[:, stop - 1 : stop], cache)
                     torch.testing.assert_close(step[:, 0], model(idx[:, :stop])[:, -1])
 
+    def test_window_layers_see_only_the_last_window_tokens_and_the_cache_agrees(self):
+        torch.manual_seed(5)
+        idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5, 6], [2, 0, 3, 4, 0, 5, 6, 7]])
+        cfg = dict(vocab_size=8, dim=16, head_dim=8, n_layers=3, block_size=8, eot_id=0, global_layers="1", window=3)
+        for masked in (True, False):
+            with self.subTest(masked=masked), torch.inference_mode():
+                model = Llama(Config(**cfg, doc_mask=masked)).eval()
+                self.assertEqual(model.cfg.window_layers, {1, 2})
+                cache = [{} for _ in model.blocks]
+                torch.testing.assert_close(model(idx[:, :3], cache), model(idx[:, :3]))
+                for stop in range(4, idx.shape[1] + 1):
+                    torch.testing.assert_close(model(idx[:, stop - 1 : stop], cache)[:, 0], model(idx[:, :stop])[:, -1])
+        model = Llama(Config(**cfg))
+        dense = model.causal_mask(idx, window=3)[0, 0]
+        self.assertTrue(torch.equal(dense, torch.tril(torch.ones(8, 8, dtype=torch.bool)) & ~torch.tril(torch.ones(8, 8, dtype=torch.bool), -3)))
+        self.assertEqual(Config(**{**cfg, "global_layers": "1,2,3"}).window_layers, frozenset())  # all global
+        self.assertEqual(Config(**{**cfg, "window": 8}).window_layers, frozenset())  # a window of block_size is full attention
+        with self.assertRaises(ValueError):
+            Config(**{**cfg, "global_layers": "4"})
+
     def test_tuning_for_token_holdout_ignores_future_losses(self):
         steps = np.array([1, 2, 3, 4])
         base = Run("early", Config(lr=0.001), steps, steps * 100, steps * 200, np.array([1.6, 1.4, 1.2, 1.1]))

@@ -70,6 +70,11 @@ Notes:
   embedding, so the logits are never materialized. Elsewhere `auto` falls back to its `torch.compile` version.
 - **Attention.** Plain causal attention is `F.scaled_dot_product_attention`, which uses FlashAttention on CUDA in bf16.
   `--doc-mask` keeps each token inside its own document with FlexAttention.
+  `--global-layers 1,2,3,4` (1-indexed) keeps full attention on those layers and gives every other layer a sliding window of
+  `--window` tokens (default 512; with FlexAttention, also combined with `--doc-mask`). With the flag unset all layers are global, and a window
+  of `--block-size` or more is full attention, so it only does something at a context longer than the window (e.g. `--block-size 2048`).
+  The FLOPs per token count a windowed layer's attention over `window` positions. Generation still keeps every key in the KV cache
+  (at most `block_size`) and masks the window.
 - **Batches.** A step is `--global-batch` tokens (16,384); `--batch-size` is the per-device micro-batch in sequences and gradient accumulation makes up the rest (it must divide evenly). `--micro-tokens N`
   sets `--batch-size` from a token count instead (`N // block_size`, at most the step), so a sweep over `--block-size` or `--global-batch` keeps one micro-batch size in tokens and, with `N` the step, no accumulation. CUDA graphs
   cannot accumulate gradients (the next replay overwrites the previous micro-batch's gradient tensors), so a run that accumulates compiles without them (`compile_(..., cudagraphs=False)`, automatic here): the same

@@ -1,7 +1,8 @@
 """A Llama-style decoder: pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied input/output embedding.
 
 Attention is `F.scaled_dot_product_attention`, which runs FlashAttention on CUDA in bf16. With `doc_mask` a token only
-sees its own document and attention goes through FlexAttention instead (a BlockMask skips what the mask rules out).
+sees its own document and attention goes through FlexAttention instead (a BlockMask skips what the mask rules out). With
+`global_layers` only the listed layers keep full attention and the rest see the last `window` tokens (also FlexAttention).
 
 `forward` returns the final normed hidden states, not logits: the training loss is computed from them and
 `classifier_weight` by a cut cross-entropy, so the (batch, block, vocab) logits never exist. `logits` projects hidden
@@ -131,17 +132,23 @@ class Llama(nn.Module):
     def logits(self, h: torch.Tensor) -> torch.Tensor:
         return F.linear(h, self.classifier_weight)
 
-    def doc_mask(self, idx: torch.Tensor) -> BlockMask | torch.Tensor:
-        """Causal attention that stays inside a document: a FlexAttention BlockMask on CUDA, the same mask as a dense
-        boolean (B, 1, T, T) tensor elsewhere (FlexAttention is only fast compiled, and has no CPU backward).
+    def causal_mask(self, idx: torch.Tensor, window: int = 0, docs: bool = False) -> BlockMask | torch.Tensor:
+        """Causal attention, optionally limited to the last `window` tokens and/or to the token's own document: a
+        FlexAttention BlockMask on CUDA, the same mask as a dense boolean (B, 1, T, T) tensor elsewhere (FlexAttention
+        is only fast compiled, and has no CPU backward).
 
-        An end-of-text token closes a document as a target, but as an input it starts the next one (that is how
-        generation begins), so it opens the new document here. Tokens before the first end-of-text of a window form
+        With `docs`: an end-of-text token closes a document as a target, but as an input it starts the next one (that is
+        how generation begins), so it opens the new document here. Tokens before the first end-of-text of a window form
         a document whose beginning is out of view. Built inside `forward`, so under `compile` it is part of the graph."""
-        doc = (idx == self.cfg.eot_id).cumsum(1)
+        doc = (idx == self.cfg.eot_id).cumsum(1) if docs else None
 
         def mask_mod(b, h, q_idx, kv_idx):
-            return (q_idx >= kv_idx) & (doc[b, q_idx] == doc[b, kv_idx])
+            keep = q_idx >= kv_idx
+            if window:
+                keep = keep & (q_idx - kv_idx < window)
+            if doc is not None:
+                keep = keep & (doc[b, q_idx] == doc[b, kv_idx])
+            return keep
 
         b, t = idx.shape
         if idx.device.type == "cuda":
@@ -154,13 +161,15 @@ class Llama(nn.Module):
 
         `cache` is a KV cache for generation, a list with one dict per block (start with empty dicts). The first call
         primes it with the whole context; later calls pass only the new token, whose position is the cache length.
-        The cached length plus T must stay <= block_size. Document boundaries apply with or without a cache."""
+        The cached length plus T must stay <= block_size. Document boundaries and the window apply with or without a cache."""
         t = idx.shape[1]
         pos = cache[0].get("pos", 0) if cache else 0
-        mask = None
-        if self.cfg.doc_mask:
-            if not pos:
-                mask = self.doc_mask(idx)
+        docs, local, window = self.cfg.doc_mask, self.cfg.window_layers, self.cfg.window
+        mask = local_mask = None  # for the global layers (None: plain causal flash attention) and for the windowed ones
+        if not pos:
+            mask = self.causal_mask(idx, docs=True) if docs else None
+            local_mask = self.causal_mask(idx, window, docs) if local else None
+        if docs:
             if cache:
                 positions = torch.arange(pos, pos + t, device=idx.device)
                 start = torch.where(idx == self.cfg.eot_id, positions, -1).amax(dim=1)
@@ -169,12 +178,16 @@ class Llama(nn.Module):
                     keys = torch.arange(pos + t, device=idx.device)
                     mask = keys[None, None, None, :] >= start[:, None, None, None]
                 cache[0]["document_start"] = start
+        if pos and local:  # one new token: it sees the last `window` keys (itself included), and its own document if `docs`
+            local_mask = torch.arange(pos + t, device=idx.device)[None, None, None, :] >= pos + t - window
+            if mask is not None:
+                local_mask = local_mask & mask
         if cache:
             cache[0]["pos"] = pos + t
         cos, sin = self.rope_cos[pos : pos + t], self.rope_sin[pos : pos + t]
         x = self.tok_emb(idx)
         for i, block in enumerate(self.blocks):
-            x = block(x, cos, sin, cache[i] if cache is not None else None, mask)
+            x = block(x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask)
         return self.norm(x)
 
     @torch.no_grad()

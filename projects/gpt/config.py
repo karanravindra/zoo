@@ -37,6 +37,8 @@ class Config(RunConfig):
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     doc_mask: bool = False  # attention stays inside a document (FlexAttention); off = plain causal attention (flash)
+    global_layers: str = ""  # comma-separated 1-indexed layers that keep full attention, e.g. "1,2,3,4": every other layer attends to the last `window` tokens only (FlexAttention); "" = every layer is global
+    window: int = 512  # sliding-window length of the layers not in `global_layers` (a window of block_size or more is full attention)
     # optimization (steps, not epochs: a pretraining run is usually less than one pass over the corpus)
     epochs: int = -1  # no epoch limit, `max_steps` ends the run
     max_steps: int = 5000  # optimizer steps (set from max_flops when that is)
@@ -68,8 +70,22 @@ class Config(RunConfig):
     def __post_init__(self) -> None:
         if self.aspect:
             self.dim = self.aspect * self.n_layers
+        self.window_layers  # validates global_layers and window
         if self.micro_tokens:
             self.batch_size = max(min(self.micro_tokens, self.global_batch // self.devices) // self.block_size, 1)
+
+    @property
+    def window_layers(self) -> frozenset[int]:
+        """The 0-indexed layers that use sliding-window attention: those not in `global_layers` (1-indexed), once any is
+        named. Empty when `global_layers` is empty or the window covers the whole context."""
+        if not self.global_layers.strip():
+            return frozenset()
+        if self.window < 1:
+            raise ValueError(f"window must be at least 1, got {self.window}")
+        keep = {int(part) for part in self.global_layers.split(",") if part.strip()}
+        if not keep <= set(range(1, self.n_layers + 1)):
+            raise ValueError(f"global_layers {self.global_layers!r} must be 1-indexed layers within 1..{self.n_layers}")
+        return frozenset() if self.window >= self.block_size else frozenset(range(self.n_layers)) - {i - 1 for i in keep}
 
     @property
     def hidden_dim(self) -> int:
@@ -110,11 +126,12 @@ class Config(RunConfig):
     def train_flops_per_token(self) -> float:
         """Forward + backward FLOPs per token at the full context: matmuls only, 2 FLOPs per multiply-add, the
         backward pass costing two forwards (the "6 * params * tokens" rule, plus attention). Norms, RoPE and
-        activations are left out; causal masking is not credited, so attention counts every position."""
+        activations are left out; causal masking is not credited, so attention counts every position (a windowed layer, `window` of them)."""
         d, t = self.dim, self.block_size
-        attn = 8 * d * d + 4 * t * d  # q, k, v, o projections; QK^T and the weighted sum over t positions
+        n_local = len(self.window_layers)
+        attn = lambda span: 8 * d * d + 4 * span * d  # q, k, v, o projections; QK^T and the weighted sum over span positions  # noqa: E731
         mlp = 6 * d * self.hidden_dim  # the three SwiGLU matrices
-        forward = self.n_layers * (attn + mlp) + 2 * self.vocab_size * d  # plus the output projection
+        forward = (self.n_layers - n_local) * attn(t) + n_local * attn(self.window) + self.n_layers * mlp + 2 * self.vocab_size * d  # plus the output projection
         return 3 * forward
 
     def budget_steps(self, train_tokens: int) -> int:
