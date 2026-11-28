@@ -29,7 +29,7 @@ dominated by the initial weights.
 
 | Command | What it does |
 | --- | --- |
-| `prepare` | Streams a dataset into temporary text shards, trains a byte-level BPE with gigatoken, encodes every shard and writes the token shards. `--dataset tinystories` (default) or `fineweb-edu` (the 10BT sample, 10,000 documents held out for validation, 32,768 tokens); `--max-docs` caps the training documents. |
+| `prepare` | Streams a dataset into temporary text shards, trains a byte-level BPE with gigatoken, encodes every shard and writes the token shards. `--dataset fineweb-edu` (default; the 10BT sample, 10,000 documents held out for validation, 32,768 tokens) or `tinystories`; `--max-docs` caps the training documents. |
 | `pretrain` | Trains on the corpus. Takes the vocabulary and end-of-text id from it. Checkpoints the best by `val/loss`. `--aspect A` sizes the model by `--n-layers` alone (width = A x layers), `--max-flops C` trains to a compute budget (steps = C / (FLOPs per token x `--global-batch`), at most one pass over the corpus), and `--lr-width-exp p` scales the peak LR by `(256 / width) ** p`, so one learning-rate rule covers a ladder of sizes. |
 | `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). |
 | `fit-lr` | Scaling study, step 1: from the finished runs of a learning-rate sweep, the best peak LR at each width and one rule `LR*(width)`, with the flags to use it (`--steps 2500 5000` reads every run at those steps too: with a constant LR and an EMA a run's first k steps are a k-step run). |

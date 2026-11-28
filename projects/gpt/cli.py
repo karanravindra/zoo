@@ -1,6 +1,6 @@
 """GPT: a Llama-style language model, pretrained on a token corpus.
 
-  uv run projects/gpt/cli.py prepare [--dataset tinystories]   download, train the tokenizer, write token shards
+  uv run projects/gpt/cli.py prepare [--dataset fineweb-edu]   download, train the tokenizer, write token shards
   uv run projects/gpt/cli.py pretrain [flags]                  pretrain on the prepared corpus
   uv run projects/gpt/cli.py sample <checkpoint> [flags]       continue a prompt
   uv run projects/gpt/cli.py prepare-evals [--dataset ...]     download the evaluation sets, save the validation documents' metadata

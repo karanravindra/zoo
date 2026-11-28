@@ -21,7 +21,7 @@ VAL_ALIGN = 64  # the validation set is a multiple of this many windows, so ever
 class Config(RunConfig):
     """Pretraining. The model fields rebuild the network from a checkpoint, so later stages reuse this class."""
 
-    dataset: str = "tinystories"  # a corpus written by `prepare` (see SOURCES in prepare.py)
+    dataset: str = "fineweb-edu"  # a corpus written by `prepare` (see SOURCES in prepare.py)
     corpus_build: Suppress[str | None] = None  # versioned corpus path relative to the dataset root, recorded by pretrain
     # model (about 5.9M parameters with the defaults)
     vocab_size: int = 4096  # set from the corpus by cli.py
@@ -133,7 +133,7 @@ class Config(RunConfig):
 class PrepareConfig:
     """Download a corpus, train its tokenizer and write the token shards, so `pretrain` starts straight away."""
 
-    dataset: str = "tinystories"  # a key of SOURCES in prepare.py
+    dataset: str = "fineweb-edu"  # a key of SOURCES in prepare.py
     vocab_size: int | None = None  # BPE vocabulary size, special tokens included (default: the dataset's)
     vocab_docs: int = 300_000  # training documents used to learn the BPE merges
     max_docs: int = 0  # keep only this many training documents (0 = all)
