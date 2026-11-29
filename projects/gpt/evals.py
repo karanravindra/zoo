@@ -526,7 +526,7 @@ def run_task(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
 
 
 def flatten(prefix: str, value, out: dict[str, float]) -> dict[str, float]:
-    """eval/<key>/<task>/<metric>/... for the numbers of a nested result (the 67 blimp paradigms and 57 mmlu subjects stay in eval.json)."""
+    """<prefix>/<task>/<metric>/... for the numbers of a nested result (the 67 blimp paradigms and 57 mmlu subjects stay in eval.json)."""
     if isinstance(value, dict):
         for k, v in value.items():
             if k not in ("paradigms", "subjects"):
@@ -615,8 +615,8 @@ def run_eval(cfg: EvalConfig) -> None:
         finally:
             if results:
                 print(f"  wrote {run_dir / 'eval' / (key + '.json')}")
-                if cfg.wandb:
-                    log_wandb(run_dir, flatten(f"eval/{key}", results, {}))
+                if cfg.wandb and latest:  # the same names in every run, so W&B can tabulate and plot them; a quick check (--limit ...) must not replace a full one
+                    log_wandb(run_dir, flatten("eval", results, {}), module.tokens_seen // mc.global_batch)
         del module, sc
         torch.cuda.empty_cache()
 
@@ -627,14 +627,16 @@ def wandb_run_id(run_dir: Path) -> str:
     return folders[-1].name.rsplit("-", 1)[1] if folders else run_dir.name
 
 
-def log_wandb(run_dir: Path, values: dict[str, float]) -> None:
-    """Adds the numbers to the summary of the run's W&B run. A failure here loses nothing: eval.json is already written."""
+def log_wandb(run_dir: Path, values: dict[str, float], step: int) -> None:
+    """Logs the numbers to the run's W&B run as one more history row, at the run's last `trainer/global_step` (which also
+    puts them in the summary). A summary alone gives a table column but no point for a chart, whose panels plot history.
+    A failure here loses nothing: eval.json is already written."""
     try:
         import wandb
 
         run_id = wandb_run_id(run_dir)
         run = wandb.init(project=PROJECT, id=run_id, resume="allow", dir=str(run_dir), settings=wandb.Settings(silent=True))
-        run.summary.update(values)
+        run.log({**values, "trainer/global_step": step})
         run.finish()
         print(f"  logged {len(values)} values to W&B run {run_id}")
     except Exception as e:
