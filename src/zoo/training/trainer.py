@@ -33,6 +33,34 @@ def compile_(model: torch.nn.Module, cudagraphs: bool = True) -> torch.nn.Module
     return model
 
 
+def backfill_history(run, project: str, resume: str) -> None:
+    """Replays the logged metrics of the run a checkpoint came from into `run`, up to the checkpoint's step.
+
+    A resumed run is a new W&B run, whose `_step` (the default x-axis) would start again at 0 and which would hold none of
+    its parent's history. The parent's rows (`runs/<project>/<parent id>/checkpoints/<ckpt>` names it) are logged again
+    with their own `_step`, so the plots run on from the parent's last point. Only the numeric metrics are copied (not
+    the text samples or the system stats), and the rows get the time of the replay. A warning is printed and the run
+    goes on without history if the parent cannot be read."""
+    import wandb
+
+    parent = Path(resume).parent.parent.name
+    done = int(torch.load(resume, map_location="cpu", weights_only=False)["global_step"])
+    try:
+        api = wandb.Api()
+        rows = list(api.run(f"{api.default_entity}/{project}/{parent}").scan_history())
+    except Exception as e:  # noqa: BLE001
+        print(f"WARNING: not copying the history of W&B run {parent} ({e!r}): the new run starts at step 0 without it")
+        return
+    n = 0
+    for row in sorted(rows, key=lambda r: r["_step"]):
+        if row.get("trainer/global_step") is None or row["trainer/global_step"] > done:
+            continue
+        metrics = {k: v for k, v in row.items() if not k.startswith("_") and isinstance(v, (int, float)) and v == v}
+        run.log(metrics, step=row["_step"])
+        n += 1
+    print(f"Copied {n} logged rows of W&B run {parent} (up to step {done:,}) into this run")
+
+
 def make_trainer(
     cfg: RunConfig,
     project: str,
@@ -74,6 +102,8 @@ def make_trainer(
             log_model=False,
         )
         wandb_logger.experiment.config.update(asdict(cfg), allow_val_change=True)
+        if getattr(cfg, "resume", "") and cfg.wandb == "online":  # a project's resume flag: the run continues the parent's curves
+            backfill_history(wandb_logger.experiment, project, cfg.resume)
         loggers = [wandb_logger]
         if cfg.csv:
             loggers.append(CSVLogger(save_dir=run_dir, name="csv", version=""))
