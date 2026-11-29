@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, get_args
 
-from tyro.conf import Positional, Suppress
+from tyro.conf import Positional
 
 from zoo.training import RunConfig
 
@@ -22,7 +22,7 @@ class Config(RunConfig):
     """Pretraining. The model fields rebuild the network from a checkpoint, so later stages reuse this class."""
 
     dataset: str = "fineweb-edu"  # a corpus written by `prepare` (see SOURCES in prepare.py)
-    corpus_build: Suppress[str | None] = None  # versioned corpus path relative to the dataset root, recorded by pretrain
+    corpus_build: str | None = None  # train on this build of the corpus (a path relative to the dataset root, e.g. .builds/tmp1t0hnt13) instead of the current one; pretrain records the one it used
     # model (about 5.9M parameters with the defaults)
     vocab_size: int = 4096  # set from the corpus by cli.py
     eot_id: int = 256  # end-of-text id, set from the corpus by cli.py
@@ -35,6 +35,7 @@ class Config(RunConfig):
     multiple_of: int = 32  # the SwiGLU hidden size (about 8/3 * dim) is rounded up to a multiple of this
     ff_mult: float = 0.0  # > 0: the SwiGLU hidden size is ff_mult * dim (before rounding) instead of Llama's 8/3 * dim; 4 = a 4x MLP
     tie_embeddings: bool = True  # the output projection shares the input embedding; off = its own vocab x dim matrix (one more embedding's worth of parameters)
+    input_proj: bool = False  # a bias-free dim x dim linear after the embedding lookup, so a tied matrix serves the input and output sides through different spaces (dim^2 more parameters)
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     doc_mask: bool = False  # attention stays inside a document (FlexAttention); off = plain causal attention (flash)
@@ -64,6 +65,9 @@ class Config(RunConfig):
     sample_tokens: int = 128  # 0 = no samples
     sample_temperature: float = 0.8
     sample_top_k: int = 40
+    # resuming
+    resume: str = ""  # continue from this checkpoint: its weights, EMA, optimizer and step, on windows the run has not seen (the data order is a fixed permutation of the corpus, seeded by --seed). max_flops / max_steps are then the run's TOTAL, so raise them; model and optimizer flags must match the checkpoint (a mismatch is an error naming them); a constant LR only
+    allow_repeat_data: bool = False  # resume from a checkpoint that does not record its data order (made before this flag existed): its seen windows are unknown, so about steps*global_batch/corpus of the new ones repeat it
     # runtime
     loss: Literal["auto", "cce", "torch_compile", "torch"] = "auto"  # auto = Apple's cut cross-entropy on CUDA with bf16, else its torch.compile version; torch = plain F.cross_entropy
     devices: int = 1  # GPUs; more than one trains with DDP (supported, not yet exercised)
@@ -100,9 +104,9 @@ class Config(RunConfig):
 
     @property
     def n_params_body(self) -> int:
-        """Parameters outside the token embedding (and the untied output matrix): the blocks and the final norm."""
+        """Parameters outside the token embedding (and the untied output matrix): the blocks, the final norm and the input projection."""
         d, h = self.dim, self.hidden_dim
-        return self.n_layers * (4 * d * d + 3 * d * h + 2 * d) + d
+        return self.n_layers * (4 * d * d + 3 * d * h + 2 * d) + d + (d * d if self.input_proj else 0)
 
     @property
     def n_params(self) -> int:
@@ -178,14 +182,14 @@ class EvalConfig:
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
-    wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<key>/<task>/<metric> (WANDB_MODE=offline when unreachable)
+    wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<task>/<metric>, for a full evaluation only (WANDB_MODE=offline when unreachable)
 
 
 @dataclass
 class LRFitConfig:
     """The best peak learning rate at each width of the learning-rate sweep, and one rule for all of them (`scaling.py`)."""
 
-    group: str = "tinystories-lr"  # W&B group of the sweep (sweeps/scaling_lr.yaml); its finished runs are read from <runs>/gpt/
+    group: str = "tinystories-lr"  # W&B group of the sweep (scaling_lr.yaml); its finished runs are read from <runs>/gpt/
     near: float = 0.12  # a run joins the rule's regression when its loss is within this of its width's best
     steps: tuple[int, ...] = ()  # read every run's validation loss at these optimizer steps (a constant LR with an EMA makes the first k steps of a long run the same as a k-step run); () = the last step of each run
     out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
@@ -195,7 +199,7 @@ class LRFitConfig:
 class ScalingConfig:
     """Fit the loss as a function of model size and tokens on a ladder sweep (`scaling.py`): IsoFLOP profiles, the parametric law, held-out checks."""
 
-    group: str = "tinystories-ladder"  # W&B group of the ladder sweeps (sweeps/scaling_ladder.yaml and its bracket/seed siblings)
+    group: str = "tinystories-ladder"  # W&B group of the ladder sweeps (scaling_ladder.yaml and its bracket/seed siblings)
     params: Literal["total", "body"] = "total"  # N: every parameter (the tied embedding once) or those outside the embedding
     lr: Literal["tuned", "rule"] = "tuned"  # the run taken for each size: the lowest final loss among the learning rates run at that size (the bracket's), or only the rule's (`rule_lr`)
     rule_lr: float = 2e-3  # the ladder's base LR (--lr of scaling_ladder.yaml; the peak at width 256, scaled by 256 / width)
@@ -211,11 +215,11 @@ class ScalingConfig:
 class ShapeConfig:
     """How the loss depends on the shape of the model at equal compute (`scaling.py`): depth x width, MLP size, head size, context length."""
 
-    group: str = "tinystories-shape"  # W&B group of the shape sweeps (sweeps/scaling_shape*.yaml, scaling_ff.yaml, ...)
+    group: str = "tinystories-shape"  # W&B group of the shape sweeps (scaling_shape*.yaml, scaling_ff.yaml, ...)
     flops: tuple[float, ...] = (1e15, 2e15, 2.5e15)  # training budgets to compare the shapes at (read off each run's validation curve)
     min_tokens: float = 1e7  # a run is left out of a budget it reaches with fewer tokens than this (3x the 200-step warmup: the warmup would decide its loss); 1e7 keeps the largest cells of the grid (22.8M parameters is 1.7e7 tokens at 2.5e15 FLOPs), 3e7 drops everything above about 12M
     ladder: str = "tinystories-ladder"  # W&B group of the ladder, to check that its aspect-64 runs agree with the grid's ("" = skip)
-    lr_group: str = "tinystories-shape-lr"  # W&B group of the depth x LR runs (sweeps/scaling_shape_lr.yaml), read with the grid's rule-LR runs of the same width ("" = skip)
+    lr_group: str = "tinystories-shape-lr"  # W&B group of the depth x LR runs (scaling_shape_lr.yaml), read with the grid's rule-LR runs of the same width ("" = skip)
     out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
 
 
@@ -223,7 +227,7 @@ class ShapeConfig:
 class OptimConfig:
     """Optimizer settings (weight decay, AdamW beta2, warmup, tokens per step with the learning rate, gradient clipping, document mask) of one model size, at equal compute (`scaling.py`)."""
 
-    group: str = "tinystories-optim"  # W&B group of the optimizer sweeps (sweeps/scaling_wd.yaml, scaling_beta2.yaml, scaling_warmup.yaml, scaling_batch.yaml, and sweeps/scaling_misc.sh for the rest)
+    group: str = "tinystories-optim"  # W&B group of the optimizer sweeps (scaling_wd.yaml, scaling_beta2.yaml, scaling_warmup.yaml, scaling_batch.yaml, and sweeps/scaling_misc.sh for the rest)
     base: str = "tinystories-shape"  # W&B group of the recipe they are compared with: its run of the same size and seed 0, at the ladder's settings
     flops: tuple[float, ...] = (1e15, 2e15, 2.5e15)  # training budgets to compare at (read off each run's validation curve)
     min_tokens: float = 3e7  # a run is left out of a budget it reaches with fewer tokens than this
@@ -234,7 +238,7 @@ class OptimConfig:
 class AnnealConfig:
     """A constant-LR run with EMA against a run that anneals its LR to zero over the same steps (`scaling.py`)."""
 
-    group: str = "tinystories-anneal"  # W&B group of the annealed runs (sweeps/scaling_anneal.yaml)
+    group: str = "tinystories-anneal"  # W&B group of the annealed runs (scaling_anneal.yaml)
     ladder: str = "tinystories-ladder"  # W&B group of the constant-LR runs they are compared with
     out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
 

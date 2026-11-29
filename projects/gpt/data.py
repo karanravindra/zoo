@@ -10,7 +10,7 @@ import lightning as L
 import numpy as np
 import torch
 from config import VAL_ALIGN, Config
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 
 from zoo.artifacts import current_build
 from zoo.data.text import Shards
@@ -84,10 +84,46 @@ def val_window_ids(n_windows: int, block_size: int, val_tokens: int) -> list[int
     return np.linspace(0, n_windows - 1, n).astype(int).tolist()
 
 
+def stage_order(n: int, seed: int, seen: np.ndarray) -> np.ndarray:
+    """The windows of an `n`-window corpus that are not in `seen`, in a fixed random order given by `seed`. With nothing
+    seen this is `randperm(n)`, the order every run had before runs could be extended."""
+    rest = np.setdiff1d(np.arange(n), seen) if len(seen) else np.arange(n)
+    return rest[torch.randperm(len(rest), generator=torch.Generator().manual_seed(seed)).numpy()]
+
+
+def consumed(stages: list[dict]) -> np.ndarray:
+    """The windows a run has trained on, from its `data_order` stages: each is `{n, seed, count}`, the first `count`
+    windows of `stage_order(n, seed, seen so far)`. A run that continues an earlier one (on the same corpus, or on a longer
+    one that starts with it) adds a stage, so a chain of extensions never repeats a window."""
+    seen = np.empty(0, dtype=np.int64)
+    for st in stages:
+        seen = np.union1d(seen, stage_order(st["n"], st["seed"], seen)[: st["count"]])
+    return seen
+
+
+class PermSampler(Sampler):
+    """The training order: a fixed random order of the windows not in `seen`, given by `seed` (epoch k uses seed + k and
+    covers every window), so a resumed run continues after the windows an earlier run consumed, whatever the corpus's
+    length has become. `__len__` stays the full epoch, so Lightning's epoch bookkeeping (the batch counters it restores from
+    a checkpoint count from the epoch's start) lines up."""
+
+    def __init__(self, n: int, seed: int, seen: np.ndarray | None = None):
+        self.n, self.seed, self.seen, self.epoch = n, seed, np.empty(0, dtype=np.int64) if seen is None else seen, 0
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __iter__(self):
+        order = stage_order(self.n, self.seed + self.epoch, self.seen if self.epoch == 0 else np.empty(0, dtype=np.int64))
+        self.epoch += 1
+        return iter(order.tolist())
+
+
 class GPTData(L.LightningDataModule):
-    def __init__(self, cfg: Config, root: Path | None = None):
+    def __init__(self, cfg: Config, root: Path | None = None, seen: np.ndarray | None = None):
         super().__init__()
         self.cfg = cfg
+        self.seen = seen  # windows an earlier run consumed (a resumed run skips them)
         self.root = root if root is not None else corpus_dir(cfg.dataset)
 
     def prepare_data(self) -> None:
@@ -102,7 +138,7 @@ class GPTData(L.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader:
         n = self.cfg.num_workers
-        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, shuffle=True, drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
+        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
 
     def val_dataloader(self) -> DataLoader:
         n = min(2, self.cfg.num_workers)

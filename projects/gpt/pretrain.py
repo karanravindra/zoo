@@ -27,6 +27,8 @@ class LitGPT(L.LightningModule):
         self.cfg = Config.from_dict(cfg)
         self.net = Llama(self.cfg)
         self.tokens_seen = 0
+        self.prev_stages: list[dict] = []  # the data order of the run this one continues (set by cli.py with --resume)
+        self.n_windows = 0  # training windows of the corpus (set by cli.py)
         self.loss_impl = "torch"
 
     def setup(self, stage: str) -> None:
@@ -116,6 +118,10 @@ class LitGPT(L.LightningModule):
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["tokens_seen"] = self.tokens_seen
+        # the training order is `data.PermSampler`; `data.consumed(stages)` says which windows were consumed, so `--resume` can skip them
+        seen = self.tokens_seen // self.cfg.block_size
+        stages = [*self.prev_stages, {"n": self.n_windows, "seed": self.cfg.seed, "count": seen - sum(st["count"] for st in self.prev_stages)}]
+        checkpoint["data_order"] = {"sampler": "perm-v2", "seed": self.cfg.seed, "block_size": self.cfg.block_size, "windows_seen": seen, "stages": stages}
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.tokens_seen = checkpoint.get("tokens_seen", 0)

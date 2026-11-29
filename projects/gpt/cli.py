@@ -18,37 +18,101 @@ with local files in `<runs>/gpt/<run id>/`: `checkpoints/` (the best by val/loss
 """
 
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated
 
+import numpy as np
 import torch
 import tyro
 from config import AnnealConfig, Config, EvalConfig, LRFitConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig
-from data import GPTData, checkpoint_corpus, corpus_dir, corpus_root, load_meta, load_tokenizer
+from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
 from prepare import prepare_corpus
 from pretrain import LitGPT
 from torchinfo import summary
 
+from zoo.data.text import Shards
 from zoo.training import load_module, make_trainer
 from zoo.utils.device import get_device, seed_everything
 
 PROJECT = "gpt"
 
 
+RESUME_MUST_MATCH = (
+    "dataset dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
+    "global_batch lr lr_width_exp weight_decay beta2 lr_schedule warmup grad_clip ema seed"
+).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order
+
+
+def check_prefix(old: Path, new: Path) -> None:
+    """A run may continue on a different corpus build only if the new one starts with the old: the same tokenizer, the same
+    validation tokens, and the old training tokens as its first tokens (so every window the old run saw is a window of the
+    new corpus, with the same contents)."""
+    if old.resolve() == new.resolve():
+        return
+    if (old / "tokenizer.json").read_bytes() != (new / "tokenizer.json").read_bytes():
+        raise SystemExit(f"--resume: the tokenizer of {new} differs from that of the checkpoint's corpus {old}")
+    for split in ("validation", "train"):
+        a, b = Shards(old / split), Shards(new / split)
+        if len(a) > len(b) or (split == "validation" and len(a) != len(b)):
+            raise SystemExit(f"--resume: the {split} split of {new} ({len(b):,} tokens) does not contain that of the checkpoint's corpus {old} ({len(a):,})")
+        for i in range(0, len(a), 1 << 26):
+            j = min(i + (1 << 26), len(a))  # the old corpus's range only: the new one goes on past it
+            if not np.array_equal(a[i:j], b[i:j]):
+                raise SystemExit(f"--resume: the {split} tokens of {new} differ from those of the checkpoint's corpus {old} (from token {i:,}): it is not an extension of it")
+
+
+def resume_state(cfg: Config, root: Path) -> tuple[dict, list[dict]]:
+    """Validates `--resume` against the checkpoint and returns it with the data order stages of the run it continues."""
+    ckpt = torch.load(cfg.resume, map_location="cpu", weights_only=False)
+    old = ckpt["hyper_parameters"]["cfg"]
+    bad = [f"--{f.replace('_', '-')}: checkpoint {old.get(f)!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f) != getattr(cfg, f)]
+    if bad:
+        raise SystemExit("--resume: these differ from the checkpoint's run (pass the same values):\n  " + "\n  ".join(bad))
+    if cfg.lr_schedule != "constant":
+        raise SystemExit(f"--resume needs a constant learning rate: a {cfg.lr_schedule!r} schedule depends on the total number of steps, which a longer run changes")
+    order = ckpt.get("data_order")
+    if order is None:
+        if not cfg.allow_repeat_data:
+            raise SystemExit(f"--resume: {cfg.resume} does not record its data order (it was made before resume support), so the windows it saw are unknown and the continuation would repeat some of them. "
+                             "Pass --allow-repeat-data to continue anyway on a fresh permutation, or restart from scratch.")
+        seen = ckpt["tokens_seen"] // cfg.block_size
+        print(f"WARNING: unknown data order; roughly {seen:,} windows were seen and a fresh permutation will repeat about that share of them.")
+        return ckpt, []
+    assert order["seed"] == cfg.seed and order["block_size"] == cfg.block_size, order
+    old_root = corpus_root(cfg.dataset) / old["corpus_build"] if old.get("corpus_build") else root
+    check_prefix(old_root, root)
+    if "stages" in order:
+        return ckpt, order["stages"]
+    n = (load_meta(cfg.dataset, "train", root=old_root)["length"] - 1) // cfg.block_size  # perm-v1: one stage over the checkpoint's own corpus
+    return ckpt, [{"n": n, "seed": order["seed"], "count": order["windows_seen"]}]
+
+
 def pretrain(cfg: Config) -> None:
     seed_everything(cfg.seed, deterministic=cfg.deterministic)
-    root = corpus_dir(cfg.dataset)
+    root = corpus_root(cfg.dataset) / cfg.corpus_build if cfg.corpus_build else corpus_dir(cfg.dataset)  # --corpus-build pins a build, so a new `prepare` cannot change a queue of runs
     cfg.corpus_build = str(root.resolve().relative_to(corpus_root(cfg.dataset).resolve()))
     train_meta = load_meta(cfg.dataset, "train", root=root)
     val_meta = load_meta(cfg.dataset, "validation", root=root)
     # The corpus decides the vocabulary, so the config that is logged and saved in checkpoints is the one that ran.
     cfg.vocab_size, cfg.eot_id = train_meta["vocab_size"], train_meta["eot_id"]
     cfg.tokens_per_byte = val_meta["length"] / val_meta["num_bytes"]
+    ckpt, stages = resume_state(cfg, root) if cfg.resume else (None, [])
+    seen = consumed(stages)
     if cfg.max_flops:  # needs the vocabulary above: the output projection is part of the FLOPs per token
+        wanted = int(cfg.max_flops / (cfg.train_flops_per_token * cfg.global_batch))
         cfg.max_steps = cfg.budget_steps(train_meta["length"])
+        if wanted > cfg.max_steps + cfg.val_every:
+            print(f"WARNING: max_flops {cfg.max_flops:.1e} needs {wanted:,} steps but one pass over the {train_meta['length']:,}-token corpus is {cfg.max_steps:,}: capped, because more would repeat data (prepare a bigger corpus for a longer run)")
+    if ckpt is not None:
+        done = ckpt["global_step"]
+        if cfg.max_steps <= done:
+            raise SystemExit(f"--resume: the checkpoint is at step {done:,} and the budget is {cfg.max_steps:,} steps in total: raise --max-flops (it is the run's total, not the extra)")
+        print(f"Resuming {cfg.resume} at step {done:,} ({ckpt['tokens_seen']:,} tokens): {cfg.max_steps - done:,} more steps on {(train_meta['length'] - 1) // cfg.block_size - len(seen):,} unseen windows")
     tokens = cfg.max_steps * cfg.global_batch
     print(f"{cfg.dataset}: {train_meta['length']:,} train tokens; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
     module = LitGPT(asdict(cfg))
+    module.prev_stages, module.n_windows = stages, (train_meta["length"] - 1) // cfg.block_size
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)
 
     trainer = make_trainer(
@@ -57,7 +121,7 @@ def pretrain(cfg: Config) -> None:
         accumulate_grad_batches=cfg.grad_accum,
         devices=cfg.devices, strategy="ddp" if cfg.devices > 1 else "auto",
     )  # fmt: skip
-    trainer.fit(module, GPTData(cfg, root))
+    trainer.fit(module, GPTData(cfg, root, seen=seen), ckpt_path=cfg.resume or None)
     # The corpus has no test split: the validation windows chose the checkpoint and are the final score.
 
 

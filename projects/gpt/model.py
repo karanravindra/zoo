@@ -109,6 +109,7 @@ class Llama(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.in_proj = nn.Linear(cfg.dim, cfg.dim, bias=False) if cfg.input_proj else None
         self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layers))
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
@@ -187,6 +188,8 @@ class Llama(nn.Module):
             cache[0]["pos"] = pos + t
         cos, sin = self.rope_cos[pos : pos + t], self.rope_sin[pos : pos + t]
         x = self.tok_emb(idx)
+        if self.in_proj is not None:
+            x = self.in_proj(x)
         for i, block in enumerate(self.blocks):
             x = block(x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask)
         return self.norm(x)

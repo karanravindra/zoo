@@ -8,12 +8,15 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+import cli
 import data
 from config import Config, EvalConfig, PrepareConfig
 from evals import Scorer, eval_identity, run_eval, save_task
 from model import Llama
 from prepare import prepare_corpus
 from scaling import Run, tuned_runs
+
+from zoo.data.text import write_token_corpus
 
 
 class GPTTests(unittest.TestCase):
@@ -143,6 +146,14 @@ class GPTTests(unittest.TestCase):
             model.logits(model(idx)).sum().backward()
             self.assertIsNotNone(model.classifier_weight.grad)
 
+    def test_input_projection_adds_dim_squared_parameters(self):
+        base = dict(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8)
+        plain, proj = Config(**base), Config(**base, input_proj=True)
+        self.assertEqual(proj.n_params - plain.n_params, 16 * 16)
+        model = Llama(proj)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), proj.n_params)
+        self.assertIs(model.classifier_weight, model.tok_emb.weight)
+
     def test_tuning_for_token_holdout_ignores_future_losses(self):
         steps = np.array([1, 2, 3, 4])
         base = Run("early", Config(lr=0.001), steps, steps * 100, steps * 200, np.array([1.6, 1.4, 1.2, 1.1]))
@@ -151,3 +162,40 @@ class GPTTests(unittest.TestCase):
         self.assertEqual(tuned_runs([base, other], cutoff=200)[0].id, "early")
         other.loss[-2:] = [100, 100]
         self.assertEqual(tuned_runs([base, other], cutoff=200)[0].id, "early")
+
+    def test_data_order_of_an_extended_run_never_repeats_a_window(self):
+        n_old, n_new = 100, 250
+        old_order = torch.randperm(n_old, generator=torch.Generator().manual_seed(0)).numpy()
+        first = [{"n": n_old, "seed": 0, "count": 40}]
+        np.testing.assert_array_equal(data.stage_order(n_old, 0, np.empty(0, dtype=np.int64)), old_order)  # the order every run had before extension
+        np.testing.assert_array_equal(data.consumed(first), np.sort(old_order[:40]))
+        seen = data.consumed(first)
+        order = list(data.PermSampler(n_new, 0, seen))
+        self.assertEqual(len(order), n_new - 40)
+        self.assertFalse(set(order) & set(seen.tolist()))
+        self.assertEqual(sorted(order + seen.tolist()), list(range(n_new)))  # every window once
+        second = first + [{"n": n_new, "seed": 0, "count": 70}]
+        both = data.consumed(second)
+        self.assertEqual(len(both), 110)
+        np.testing.assert_array_equal(np.intersect1d(seen, both), seen)
+        third = data.PermSampler(n_new, 0, both)
+        self.assertEqual(len(third), n_new)  # the epoch Lightning counts is the whole corpus
+        self.assertEqual(len(list(third)), n_new - 110)
+        self.assertEqual(len(list(third)), n_new)  # the next epoch covers everything again
+
+    def test_resume_accepts_only_an_extension_of_the_checkpoints_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tokens = np.arange(1000) % 50
+            for name, train in (("old", tokens[:600]), ("longer", tokens), ("changed", np.r_[tokens[:300], tokens[300:] + 1])):
+                root = tmp / name
+                root.mkdir()
+                (root / "tokenizer.json").write_text("{}")
+                write_token_corpus([train], root, "train", 64)
+                write_token_corpus([tokens[:100]], root, "validation", 64)
+            cli.check_prefix(tmp / "old", tmp / "longer")
+            cli.check_prefix(tmp / "old", tmp / "old")
+            with self.assertRaises(SystemExit):
+                cli.check_prefix(tmp / "old", tmp / "changed")
+            with self.assertRaises(SystemExit):
+                cli.check_prefix(tmp / "longer", tmp / "old")
