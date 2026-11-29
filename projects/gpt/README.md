@@ -1,6 +1,6 @@
 # GPT
 
-A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix),
+A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix, `--input-proj` adds a dim x dim linear after the embedding lookup),
 pretrained on a token corpus. It starts on TinyStories (about 5.9M parameters with the defaults) and is built to scale to
 FineWeb-Edu: the corpus is stored as token shards, and SFT, DPO and GRPO will be further stages of this project, each
 starting from the previous stage's checkpoint.
@@ -38,7 +38,7 @@ dominated by the initial weights.
 | `fit-shape` | Scaling study, shape: at equal compute, the loss against depth x width (a fitted surface, the best aspect ratio at each size), MLP size, head size and context length, with seed noise. |
 | `fit-optim` | Scaling study, optimizer settings: at equal compute, weight decay, AdamW beta2, warmup, tokens per step (with its learning rate), gradient clipping and a document mask of one size against the shape grid's run of that size. |
 | `prepare-evals` | Downloads the evaluation sets that are not in the HF cache (WikiText, PG-19, MMLU, ...) and saves the validation documents' URL and edu score (`validation/docs.json`) for the per-slice losses. |
-| `eval` | Scores checkpoints (run directories: their `last.ckpt`, EMA weights) on the evaluation suite below, offline; writes keyed reports in `eval/` and `eval/<key>/<task>/<metric>` to the run's W&B summary. |
+| `eval` | Scores checkpoints (run directories: their `last.ckpt`, EMA weights) on the evaluation suite below, offline; writes keyed reports in `eval/` and `eval/<task>/<metric>` to the run's W&B summary (full evaluations only). |
 
 Logged metrics: `train/loss`, `train/tokens_seen` and `train/flops` (cumulative over all devices; `flops` counts
 matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss`, `val/bpb` (bits per UTF-8 byte,
@@ -56,7 +56,11 @@ Files:
 - `data.py`: the corpus location, special tokens and `GPTData` (shuffled windows over the shards).
 - `prepare.py`: `SOURCES` (a new dataset is one more entry) and the sharded tokenize-and-write pipeline.
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
-- `sweeps/scaling_*.yaml` and `scaling_*.sh`: the W&B sweeps of the scaling study below, and the one-factor cells a grid would cross (the commands to start them are in each file).
+- `sweeps/`: the scripts that made the runs in the W&B `gpt` project, run as plain shell (not W&B sweeps): `embeddings.sh` (tied baseline, untied,
+  tied + input projection; group `embeddings`) and `ctx_compute.sh` (block size 512 to 4096 against FLOPs budget 3e15 to 3e17, each budget resuming the
+  last; group `ctx-sweep`). `DRY=1` prints the commands. The TinyStories sweeps of the scaling study below (`scaling_*.yaml`, `scaling_*.sh`) are no
+  longer in the tree, as their runs are not in W&B: they are in git history, e.g. `git show f1e8724:projects/gpt/sweeps/scaling_lr.yaml`, and the
+  sections below name them as they were.
 
 Notes:
 - **Shards.** Text goes to temporary shards of `--shard-mb` MB and tokens to `--shard-tokens` tokens per `.npy`
@@ -90,7 +94,7 @@ validation documents' URL and edu score to the active build's `validation/docs.j
 Each completed task is saved to `<run dir>/eval/<key>.json`, keyed by the checkpoint SHA-256 and evaluation settings.
 Calls with matching keys can fill in tasks over time. Full evaluations also update `<run dir>/eval.json` with the latest
 full report. Quick checks using `--limit` or `--limit-tokens` have their own reports. W&B metrics use
-`eval/<key>/<task>/<metric>` and the run ID from the run's W&B directory when available. By default `eval` runs every task
+`eval/<task>/<metric>`, one history row at the run's last step so charts have a point (a full evaluation only: a `--limit` check does not overwrite it) and the run ID from the run's W&B directory when available. By default `eval` runs every task
 for FineWeb-Edu and `val` plus BLiMP for TinyStories.
 
 | Task | Measures | Reports |
@@ -114,6 +118,10 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
   FineWeb-Edu model (4.6M parameters) every loss and slice is `ln(32768)` and every accuracy is at chance, the whole suite runs in under two minutes on a shared GPU, and
   `docs.json` lines up with the shard stream document by document (tokens and bytes per document correlate 0.994; shifted by one document, 0.0). Each task's result is written to `eval.json` as it finishes.
 
+### Resuming a run
+
+`pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint.
+
 ## Scaling laws
 
 A study of how the validation loss depends on model size `N` and training tokens `D`, first on TinyStories (cheap, and the place
@@ -129,7 +137,7 @@ Sizes come from one knob, `--n-layers` with `--aspect 64` (width = 64 x layers, 
 `--max-flops 1e17` or one epoch, whichever is first. All the sweeps use `--ema 0.99999` (it only caps the window), `--val-every 500`
 (200 in the shape sweeps) and `--sample-tokens 0`.
 
-| Step | Sweep (`sweeps/`) | Group | Analysis |
+| Step | Sweep (`scaling_*` files in git history at f1e8724, `projects/gpt/sweeps/`) | Group | Analysis |
 | --- | --- | --- | --- |
 | 1. Learning rate | `scaling_lr.yaml`: 3, 6 and 8 layers x 5 LRs, 5000 steps | `tinystories-lr` | `cli.py fit-lr`: the best LR per width, and the rule `LR*(width) = LR0 (width / 256) ^ -p` to pass to later sweeps as `--lr LR0 --lr-width-exp p` |
 | 2. Ladder | `scaling_ladder.yaml`: 2 to 12 layers (0.9M to 88M parameters) at the rule's LR; `scaling_bracket.yaml`: the LR x0.7 and x1.4 for 2 and 4 layers, and `scaling_bracket_ext.sh` (a script: a W&B grid would cross the sizes with every LR): x0.5 for 2 and 4 layers and x0.7 for 3, since the best was at the bracket's lower edge, and `scaling_bracket_mid.sh`: 6 layers at x0.5 and x0.7 for 10,000 steps and at x0.5 for the full run; `scaling_seeds.yaml`: seeds 1 and 2 of 3 and 4 layers | `tinystories-ladder` | `cli.py fit-scaling`: seed noise, IsoFLOP profiles, `L(N, D) = E + A N^-alpha + B D^-beta` with bootstrap error bars, the compute-optimal split, and held-out checks (the two largest sizes; the rows beyond 2e8 tokens) |
@@ -141,7 +149,8 @@ Sizes come from one knob, `--n-layers` with `--aspect 64` (width = 64 x layers, 
 Each sweep is created once (`uv run wandb sweep --project gpt projects/gpt/sweeps/<file>`) and run with `uv run wandb agent
 <entity>/gpt/<sweep id>`; the commands are also in each file. The analysis commands read the finished runs of a group from
 `<RUNS_ROOT>/gpt/<run id>/` (no network), print the fits and write their figures and `results.json` to
-`<RUNS_ROOT>/gpt/scaling/<group>/`. Choices worth knowing:
+`<RUNS_ROOT>/gpt/scaling/<group>/`. They read many finished runs and belong to none, so they have no W&B run: their PNG figures and
+`results.json` stay on disk (the one exception to logging images to W&B). Choices worth knowing:
 - `N` is every parameter with the tied embedding counted once (`--params total`); `--params body` leaves the embedding out, and the
   fit prints both. A ladder run is its size's best learning rate (the rule's, or a bracket's) with seed 0; `--lr rule` takes only the runs at the
   rule's LR (`--rule-lr`, the ladder's base LR), so every size has the same recipe (2 to 4 layers have brackets, the larger sizes do not).
