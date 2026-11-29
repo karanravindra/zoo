@@ -40,6 +40,9 @@ class EMA(Callback):
 
     def on_train_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         self._step = trainer.global_step  # nonzero when resuming
+        if self.shadow is not None:  # a resumed run's shadow comes off the checkpoint on the CPU
+            params, buffers = self._tensors(pl_module)
+            self.shadow = [s.to(t.device) for s, t in zip(self.shadow, params + buffers)]
 
     @torch.no_grad()
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
