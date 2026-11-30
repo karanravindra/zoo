@@ -58,7 +58,9 @@ Files:
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
 - `sweeps/`: the scripts that made the runs in the W&B `gpt` project, run as plain shell (not W&B sweeps): `embeddings.sh` (tied baseline, untied,
   tied + input projection; group `embeddings`) and `ctx_compute.sh` (block size 512 to 4096 against FLOPs budget 3e15 to 3e17, each budget resuming the
-  last; group `ctx-sweep`). `DRY=1` prints the commands. The TinyStories sweeps of the scaling study below (`scaling_*.yaml`, `scaling_*.sh`) are no
+  last; group `ctx-sweep`) and `muon_vs_adamw.sh` (`grid`: AdamW and Muon learning-rate grids at 6e15 FLOPs; `extend`: the best two of each to 1.2e16 and
+  2.4e16; group `muon-vs-adamw`). `--optimizer muon` trains the 2D matrices inside the blocks with Muon at `--muon-lr` (AdamW units, torch's `match_rms_adamw`;
+  0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`. `DRY=1` prints the commands. The TinyStories sweeps of the scaling study below (`scaling_*.yaml`, `scaling_*.sh`) are no
   longer in the tree, as their runs are not in W&B: they are in git history, e.g. `git show f1e8724:projects/gpt/sweeps/scaling_lr.yaml`, and the
   sections below name them as they were.
 
