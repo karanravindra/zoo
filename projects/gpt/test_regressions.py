@@ -10,6 +10,7 @@ import torch
 
 import cli
 import data
+import pretrain
 from config import Config, EvalConfig, PrepareConfig
 from evals import Scorer, eval_identity, run_eval, save_task
 from model import Llama
@@ -199,3 +200,26 @@ class GPTTests(unittest.TestCase):
                 cli.check_prefix(tmp / "old", tmp / "changed")
             with self.assertRaises(SystemExit):
                 cli.check_prefix(tmp / "longer", tmp / "old")
+
+    def test_muon_splits_the_parameters_and_resumes(self):
+        cfg = Config(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8, eot_id=0, optimizer="muon", lr=0.002, muon_lr=0.004, input_proj=True)
+        lit = pretrain.LitGPT(cfg.__dict__ | {})
+        lit.trainer = SimpleNamespace(estimated_stepping_batches=100)
+        opt = lit.configure_optimizers()["optimizer"]
+        muon, adamw = opt.optimizers
+        in_muon = {id(p) for g in muon.param_groups for p in g["params"]}
+        self.assertEqual(len(in_muon), 14)  # q, k, v, o and the three SwiGLU matrices of 2 blocks
+        self.assertFalse({id(lit.net.tok_emb.weight), id(lit.net.in_proj.weight)} & in_muon)  # the embedding and input projection stay on AdamW
+        self.assertEqual(sum(p.numel() for g in muon.param_groups for p in g["params"]) + sum(p.numel() for g in adamw.param_groups for p in g["params"]), sum(p.numel() for p in lit.net.parameters()))
+        self.assertAlmostEqual(muon.param_groups[0]["lr"] / adamw.param_groups[0]["lr"], 2.0)  # 0.004 vs 0.002, both scaled by the first warmup step
+        loss = sum((p**2).sum() for p in lit.net.parameters())
+        loss.backward()
+        before = [p.detach().clone() for p in lit.net.parameters()]
+        opt.step()
+        self.assertTrue(all(not torch.equal(a, p) for a, p in zip(before, lit.net.parameters())))
+        state = opt.state_dict()
+        lit2 = pretrain.LitGPT(cfg.__dict__ | {})
+        lit2.trainer = lit.trainer
+        opt2 = lit2.configure_optimizers()["optimizer"]
+        opt2.load_state_dict(state)
+        self.assertEqual(len(opt2.param_groups), len(opt.param_groups))

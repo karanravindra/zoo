@@ -127,8 +127,52 @@ class LitGPT(L.LightningModule):
         self.tokens_seen = checkpoint.get("tokens_seen", 0)
 
     def configure_optimizers(self):
-        decay = [p for p in self.net.parameters() if p.ndim >= 2]
-        no_decay = [p for p in self.net.parameters() if p.ndim < 2]
-        groups = [{"params": decay, "weight_decay": self.cfg.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
-        opt = torch.optim.AdamW(groups, lr=self.cfg.peak_lr, betas=(0.9, self.cfg.beta2))  # not fused: Lightning's AMP plugin cannot clip the gradients of a fused optimizer
-        return {"optimizer": opt, "lr_scheduler": make_scheduler(opt, self.cfg, int(self.trainer.estimated_stepping_batches))}
+        cfg = self.cfg
+        named = list(self.net.named_parameters())
+        muon = [p for n, p in named if cfg.optimizer == "muon" and p.ndim == 2 and n.startswith("blocks.")]  # torch's Muon takes 2D matrices only
+        taken = {id(p) for p in muon}
+        rest = [p for _, p in named if id(p) not in taken]
+        groups = [{"params": [p for p in rest if p.ndim >= 2], "weight_decay": cfg.weight_decay}, {"params": [p for p in rest if p.ndim < 2], "weight_decay": 0.0}]
+        adamw = torch.optim.AdamW([g for g in groups if g["params"]], lr=cfg.peak_lr, betas=(0.9, cfg.beta2))  # not fused: Lightning's AMP plugin cannot clip the gradients of a fused optimizer
+        opt = adamw
+        if muon:
+            matrices = torch.optim.Muon(muon, lr=cfg.muon_lr or cfg.peak_lr, weight_decay=cfg.weight_decay, momentum=cfg.muon_momentum, adjust_lr_fn="match_rms_adamw")
+            opt = JointOptimizer([matrices, adamw])
+            print(f"Muon: {sum(p.numel() for p in muon) / 1e6:.2f}M parameters in {len(muon)} matrices; AdamW: {sum(p.numel() for p in rest) / 1e6:.2f}M")
+        return {"optimizer": opt, "lr_scheduler": make_scheduler(opt, cfg, int(self.trainer.estimated_stepping_batches))}
+
+
+class JointOptimizer(torch.optim.Optimizer):
+    """Several optimizers behind one, because Lightning's automatic optimization takes a single optimizer. The parameter
+    groups are the sub-optimizers' own dicts, so a scheduler that sets `lr` on them reaches every one."""
+
+    def __init__(self, optimizers: list[torch.optim.Optimizer]) -> None:
+        super().__init__([torch.zeros(1, requires_grad=True)], {})  # a placeholder group, replaced below
+        self.optimizers = optimizers
+        self.param_groups = [g for o in optimizers for g in o.param_groups]
+
+    @property
+    def state(self):  # the sub-optimizers keep the state (momentum buffers, Adam moments)
+        return {k: v for o in self.optimizers for k, v in o.state.items()}
+
+    @state.setter
+    def state(self, _) -> None:  # Optimizer.__init__ assigns it
+        pass
+
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for o in self.optimizers:
+            o.step()
+        return loss
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for o in self.optimizers:
+            o.zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self) -> dict:
+        return {"optimizers": [o.state_dict() for o in self.optimizers]}
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        for o, sd in zip(self.optimizers, state_dict["optimizers"]):
+            o.load_state_dict(sd)
+        self.param_groups = [g for o in self.optimizers for g in o.param_groups]  # load_state_dict replaces the dicts
