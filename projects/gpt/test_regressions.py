@@ -355,6 +355,24 @@ class GPTTests(unittest.TestCase):
         opt2.load_state_dict(state)
         self.assertEqual(len(opt2.param_groups), len(opt.param_groups))
 
+class HFTaskTests(unittest.TestCase):
+    def test_hf_runs_leave_out_our_token_sets_and_unbuilt_synthetic_sets(self):
+        with tempfile.TemporaryDirectory() as d:
+            built, empty = Path(d) / "built", Path(d) / "empty"
+            built.mkdir()
+            empty.mkdir()
+            (built / "manifest.json").write_text("{}")
+            tasks = evals.hf_tasks(EvalConfig(ckpts=(), hf=("m",), synth=built), "fineweb-edu-4k")
+            self.assertIn("synth_kv", tasks)
+            self.assertIn("lama", tasks)
+            self.assertNotIn("synth_copy", tasks)
+            self.assertNotIn("synth_loop", tasks)
+            tasks = evals.hf_tasks(EvalConfig(ckpts=(), hf=("m",), synth=empty), "fineweb-edu-4k")
+            self.assertFalse([t for t in tasks if t.startswith("synth")])
+            with self.assertRaises(SystemExit):
+                evals.hf_tasks(EvalConfig(ckpts=(), hf=("m",), tasks=("synth_copy",)), "fineweb-edu-4k")
+
+
 class SynthTests(unittest.TestCase):
     META = {"vocab_size": 4096, "special_tokens": {"<|endoftext|>": 256, "<|im_start|>": 257, "<|im_end|>": 258}}  # noqa: RUF012 - read only
 
@@ -384,9 +402,9 @@ class SynthTests(unittest.TestCase):
     @staticmethod
     def prose(rng, docs=40, sentences=30):
         """Sentences of 15 to 20 words that end in a noun, preceded by a varied adjective, so that few bigrams repeat."""
-        nouns = "river lamp garden engine letter harbour bridge kettle orchard meadow lantern cottage shutter".split()
-        adjectives = "quiet cold red narrow ancient gentle busy sleepy tall pale old damp bright".split()
-        verbs = "carried watched repaired crossed painted measured guarded".split()
+        nouns = ["river", "lamp", "garden", "engine", "letter", "harbour", "bridge", "kettle", "orchard", "meadow", "lantern", "cottage", "shutter"]
+        adjectives = ["quiet", "cold", "red", "narrow", "ancient", "gentle", "busy", "sleepy", "tall", "pale", "old", "damp", "bright"]
+        verbs = ["carried", "watched", "repaired", "crossed", "painted", "measured", "guarded"]
         places = ["the village", "the coast", "the market", "the old mill", "the north road"]
         pick = lambda xs: xs[int(rng.integers(len(xs)))]
         sentence = lambda: (f"The {pick(nouns)} {pick(verbs)} {pick(places)} beside the {pick(adjectives)} {pick(nouns)} "

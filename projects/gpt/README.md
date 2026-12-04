@@ -104,7 +104,7 @@ validation documents' URL and edu score to the active build's `validation/docs.j
   evaluation and never logged to W&B; its error bars are about twice as wide.
 - `--compile` compiles the network for the scoring and pads every pass to one of a few widths (128, 256, 512, 1024, `block_size`) so that it compiles a handful of times; results match the eager ones to float rounding
   (a test checks the padding). Eager attention runs FlexAttention unfused, so this is meant to be faster; it has not been timed yet, so it is off by default.
-- `--hf <model id>...` scores Hugging Face causal LMs (e.g. `HuggingFaceTB/SmolLM2-135M openai-community/gpt2`) on the same texts. The loss sets are in bits per byte, which does not depend on the tokenizer, and our
+- `--hf <model id>...` scores Hugging Face causal LMs (e.g. `HuggingFaceTB/SmolLM2-135M openai-community/gpt2`) on the same texts. The token-id sets (`synth_copy`, `synth_loop`) are left out by default and refused by name; the synthetic sets are scored when built. The loss sets are in bits per byte, which does not depend on the tokenizer, and our
   validation shards are decoded back to text (lossless: the bytes match the corpus metadata) and re-tokenized. Results go to `<runs>/gpt/hf/<model>/eval/` and, as a full evaluation, to W&B as one run per model in the
   group `hf-reference` (eval values only).
 

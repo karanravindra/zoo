@@ -48,6 +48,7 @@ class HFScorer(Scorer):
         self.tok = AutoTokenizer.from_pretrained(model_id)
         self.net = HFNet(model).to(device).eval()
         self.device, self.bf16 = device, device.type == "cuda"
+        self.dataset, self.root = "fineweb-edu-4k", None  # the synthetic sets' default corpus; no corpus of its own
         self.eot, self.bs, self.batch_tokens = self.tok.eos_token_id, model.config.n_positions, batch_tokens
         self.rows = max(256, (1 << 26) // model.config.vocab_size)  # as `Scorer`: logits held at a time
         self.buckets = position_buckets(self.bs)

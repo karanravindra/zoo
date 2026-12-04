@@ -204,6 +204,7 @@ class Scorer:
 
     def __init__(self, module, batch_tokens: int) -> None:
         self.net, self.cfg = module.net.eval(), module.cfg
+        self.dataset = self.cfg.dataset
         self.buckets = module.position_buckets()
         self.root = checkpoint_corpus(self.cfg)
         self.tok = load_tokenizer(self.cfg.dataset, root=self.root)
@@ -411,6 +412,7 @@ class HFScorer(Scorer):
         edges = [0] + [e for e in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192) if e < self.bs] + [self.bs]
         self.buckets = list(zip(edges[:-1], edges[1:]))
         self.dataset = dataset
+        self.root = None  # no corpus: synth_set's tokenizer check does not apply
         self.n_params = sum(p.numel() for p in self.model.parameters())
 
     def encode(self, text: str) -> list[int]:
@@ -695,7 +697,7 @@ def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
 def synth_set(sc: Scorer, task: str, cfg: EvalConfig) -> tuple[list[dict], str]:
     """The items of one synthetic set (the first `limit` of them: the sets are shuffled), checked against the manifest. The
     sets hold token ids and were built with one tokenizer, so the tokenizer this scorer uses must be that one."""
-    root = cfg.synth or corpus_root(sc.cfg.dataset) / "synthetic"
+    root = cfg.synth or corpus_root(sc.dataset) / "synthetic"
     items, digest = synth.read(root, task, "uv run projects/gpt/cli.py synth")
     built_with = json.loads((root / "manifest.json").read_text())["tokenizer_sha256"]
     if (path := tokenizer_file(sc)) is not None and hashlib.sha256(path.read_bytes()).hexdigest() != built_with:
@@ -711,7 +713,7 @@ def tokenizer_file(sc: Scorer) -> Path | None:
     if sc.root is None:
         return None
     path = sc.root / "tokenizer.json"
-    return path if path.is_file() else corpus_dir(sc.cfg.dataset) / "tokenizer.json"
+    return path if path.is_file() else corpus_dir(sc.dataset) / "tokenizer.json"
 
 
 def task_synth_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
@@ -874,7 +876,7 @@ def summary_line(task: str, r: dict) -> str:
         parts.append(f"({r['tokens']:,} tokens)")
     elif "n" in r and task.startswith("synth"):
         parts.append(f"(n {r['n']:,}" + (f", {r['skipped']} too long for the window" if r.get("skipped") else "") + ")")
-    return f"  {task:<14}" + "  ".join(parts)
+    return f"  {task:<18}" + "  ".join(parts)
 
 
 def resolve_ckpt(path: Path) -> Path:
@@ -925,6 +927,22 @@ def log_hf_wandb(run_dir: Path, info: dict, results: dict) -> None:
         print(f"  W&B logging failed ({type(e).__name__}: {e}); the numbers are saved locally")
 
 
+HF_SKIP = ("synth_copy", "synth_loop")  # token ids of our tokenizer: not what a Hugging Face model reads
+
+
+def hf_tasks(cfg: EvalConfig, dataset: str) -> tuple[str, ...]:
+    """The tasks of an `--hf` run: the suite without the sets of our token ids, and without the synthetic sets when they are not built (as `eval`)."""
+    if bad := [t for t in cfg.tasks if t in HF_SKIP]:
+        raise SystemExit(f"{', '.join(bad)} hold our tokenizer's token ids: leave them out for a Hugging Face model")
+    if cfg.tasks:
+        return cfg.tasks
+    tasks = [t for t in ALL_TASKS if t not in HF_SKIP]
+    if not ((cfg.synth or corpus_root(dataset) / "synthetic") / "manifest.json").is_file():
+        print("no synthetic sets for this corpus (`cli.py synth` builds them): skipping the synth_* tasks")
+        tasks = [t for t in tasks if not t.startswith("synth")]
+    return tuple(tasks)
+
+
 def run_hf(cfg: EvalConfig) -> None:
     """Scores Hugging Face models (`--hf`) on the suite, as a reference for our own models: <runs>/gpt/hf/<model>/eval/."""
     from huggingface_hub import model_info
@@ -938,7 +956,7 @@ def run_hf(cfg: EvalConfig) -> None:
         run_dir = runs_root("gpt") / "hf" / model_id.replace("/", "__")
         run_dir.mkdir(parents=True, exist_ok=True)
         info = {"model": model_id, "revision": revision, "settings": settings, "n_params": sc.n_params, "dataset": sc.dataset}
-        tasks = cfg.tasks or ALL_TASKS
+        tasks = hf_tasks(cfg, sc.dataset)
         print(f"{model_id}: {sc.n_params / 1e6:.1f}M parameters, window {sc.bs}, eos id {sc.eot}; tasks {', '.join(tasks)}")
         latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
         results = {}
@@ -973,7 +991,7 @@ def run_eval(cfg: EvalConfig) -> None:
             raise RuntimeError(f"{path} changed while loading; evaluate a stable checkpoint")
         mc = module.cfg
         tasks = cfg.tasks or TASKS_BY_CORPUS.get(mc.dataset, ALL_TASKS)
-        if not cfg.tasks and not (cfg.synth or corpus_root(mc.dataset) / "synthetic" / "manifest.json").is_file():
+        if not cfg.tasks and not ((cfg.synth or corpus_root(mc.dataset) / "synthetic") / "manifest.json").is_file():
             print("no synthetic sets for this corpus (`cli.py synth` builds them): skipping the synth_* tasks")
             tasks = [t for t in tasks if not t.startswith("synth")]
         run_dir = path.parent.parent if path.parent.name == "checkpoints" else path.parent
