@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import gigatoken as gt
@@ -45,7 +46,15 @@ def load_meta(dataset: str, split: str, *, root: Path | None = None) -> dict:
 
 
 def load_tokenizer(dataset: str, *, root: Path | None = None) -> gt.Tokenizer:
-    return gt.Tokenizer((root if root is not None else corpus_dir(dataset)) / "tokenizer.json")
+    """The tokenizer of a corpus build. A checkpoint pins the build it trained on, which may exist only on the training
+    machine; builds of one dataset share a tokenizer (a resume requires it), so when `root` has none the dataset's
+    current build supplies it."""
+    path = (root if root is not None else corpus_dir(dataset)) / "tokenizer.json"
+    if not path.is_file() and root is not None:
+        fallback = corpus_dir(dataset) / "tokenizer.json"
+        print(f"warning: {path} does not exist: using the current build's tokenizer {fallback}", file=sys.stderr)
+        path = fallback
+    return gt.Tokenizer(path)
 
 
 class Windows(Dataset):
