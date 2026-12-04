@@ -43,6 +43,32 @@ class GPTTests(unittest.TestCase):
         np.testing.assert_array_equal(lp, expected_lp)
         np.testing.assert_array_equal(ok, expected_ok)
 
+    def test_padding_passes_to_a_few_shapes_leaves_the_scores_unchanged(self):
+        cfg = Config(vocab_size=32, dim=16, head_dim=8, n_layers=2, block_size=16, eot_id=1, doc_mask=True, window=4, global_layers="1")
+        torch.manual_seed(0)
+        net = Llama(cfg).eval()
+        sc = Scorer.__new__(Scorer)
+        sc.net, sc.bs, sc.eot, sc.batch_tokens, sc.device, sc.bf16, sc.rows = net, cfg.block_size, cfg.eot_id, 40, torch.device("cpu"), False, 256
+        gen = np.random.default_rng(0)
+        contexts = [gen.integers(2, 32, n).tolist() for n in (3, 9, 1, 14, 5, 12)]
+        continuations = [gen.integers(2, 32, n).tolist() for n in (4, 2, 20, 1, 6, 3)]  # one runs past the window of 16
+        lp, ok = sc.score(contexts, continuations, "eager")
+        sc.compiled = True  # no compile here: only the padding
+        seen = []
+        net.register_forward_hook(lambda m, args, out: seen.append(tuple(args[0].shape)))
+        lp2, ok2 = sc.score(contexts, continuations, "padded")
+        np.testing.assert_allclose(lp2, lp, atol=1e-4)
+        np.testing.assert_array_equal(ok2, ok)
+        self.assertLessEqual(len(set(seen)), 2)  # the widths are 16 (block_size: no shape of SHAPES fits below it) and its full row count
+        self.assertTrue(all(w == 16 and r == max(1, 40 // 16) for r, w in seen))
+        tokens = gen.integers(2, 32, 16 * 5 + 1)  # five windows with a batch of two: the last holds one, padded to two rows
+        sc.compiled = False
+        nll, hit = sc.stream(tokens, "eager")
+        sc.compiled = True
+        nll2, hit2 = sc.stream(tokens, "padded")
+        np.testing.assert_allclose(nll2, nll, atol=1e-4)
+        np.testing.assert_array_equal(hit2, hit)
+
     def test_eval_keeps_completed_tasks_and_separates_models_and_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

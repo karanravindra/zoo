@@ -190,9 +190,34 @@ class Scorer:
             text = text.replace(s, "")
         return np.asarray(self.tok.encode(text)).tolist()
 
+    compiled = False  # `enable_compile` was called: every forward pass is padded to one of a few shapes
+    SHAPES = (128, 256, 512, 1024)  # the widths (and block_size) a compiled network is run at: one compile each, where each new shape would recompile
+
+    def enable_compile(self) -> None:
+        """Compile the network (`--compile`): fused attention and MLP kernels instead of eager PyTorch, whose FlexAttention runs unfused (the full score
+        matrix) outside `torch.compile`. `dynamic=False` recompiles for each new shape, so `width` and `hidden` pad every pass to a handful of them."""
+        import torch._dynamo
+
+        from zoo.training import compile_
+
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+        compile_(self.net, cudagraphs=False)
+        self.compiled = True
+
+    def width(self, t: int) -> int:
+        """The width a pass of `t` tokens is run at: `t` itself eagerly, the next of `SHAPES` (at most block_size) when compiled."""
+        if not self.compiled:
+            return t
+        return next((w for w in (*self.SHAPES, self.bs) if t <= w <= self.bs), t)
+
     def hidden(self, ids: torch.Tensor) -> torch.Tensor:
+        n, t = ids.shape
+        if self.compiled:  # padded to `width` columns and to the rows a full batch of that width holds: zeros on the right and below change nothing above them (causal attention)
+            w = self.width(t)
+            rows = max(n, self.batch_tokens // w)
+            ids = F.pad(ids, (0, w - t, 0, rows - n))
         with torch.autocast(self.device.type, torch.bfloat16, enabled=self.bf16):
-            return self.net(ids).float()
+            return self.net(ids).float()[:n, :t]
 
     def nll_hits(self, h: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Cross-entropy (nats) and top-1 correctness of the next-token predictions of hidden states `h` (N, dim) for targets `y` (N,)."""
@@ -250,7 +275,7 @@ class Scorer:
         with tqdm(total=len(windows), desc=label, leave=False, disable=None) as bar:
             while i < len(windows):
                 _, _, lo, hi, _ = windows[i]
-                width = hi - lo - 1
+                width = self.width(hi - lo - 1)  # the longest of the batch, windows being sorted by length
                 batch = windows[i : i + max(1, self.batch_tokens // width)]
                 ids = torch.zeros(len(batch), width, dtype=torch.long)
                 rows, cols, owners, targets = [], [], [], []
@@ -699,6 +724,8 @@ def run_eval(cfg: EvalConfig) -> None:
         run_dir = path.parent.parent if path.parent.name == "checkpoints" else path.parent
         print(f"{run_dir.name}: {mc.n_layers} layers x {mc.dim}, {mc.n_params / 1e6:.2f}M parameters ({mc.n_params_body / 1e6:.2f}M outside the embedding), {module.tokens_seen:,} tokens, {mc.dataset}; tasks {', '.join(tasks)}")
         sc = Scorer(module, cfg.batch_tokens)
+        if cfg.compile:
+            sc.enable_compile()
         info = {
             **provenance, "ckpt": str(path), "dataset": mc.dataset, "n_params": mc.n_params,
             "n_params_body": mc.n_params_body, "tokens_seen": module.tokens_seen,

@@ -12,6 +12,7 @@ from zoo.training import RunConfig
 
 Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
+QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "blimp", "hellaswag", "piqa", "sciq")  # what `eval --quick` scores: the tasks that move for a 100M model
 TASKS_BY_CORPUS = {"tinystories": ("val", "blimp")}  # the default tasks of a corpus; any other gets them all (the knowledge sets mean nothing to a model of 4,096-token children's stories)
 LR_REF_DIM = 256  # the width that `lr` is the peak for when `lr_width_exp` is set
 VAL_ALIGN = 64  # the validation set is a multiple of this many windows, so every micro-batch size up to it divides it
@@ -188,6 +189,14 @@ class EvalConfig:
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
     wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<task>/<metric>, for a full evaluation only (WANDB_MODE=offline when unreachable)
+    compile: bool = False  # compile the network for the scoring (kernel fusion, and the fused FlexAttention instead of its unfused eager version); passes are padded to a few widths so that it compiles a handful of times. Results agree with the eager ones to float rounding. Not for --hf
+    quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, blimp, hellaswag, piqa, sciq (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
+
+    def __post_init__(self) -> None:
+        if self.quick:
+            self.limit = self.limit or 500
+            self.limit_tokens = self.limit_tokens or 2_000_000
+            self.tasks = self.tasks or QUICK_TASKS
 
 
 @dataclass
