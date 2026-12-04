@@ -10,7 +10,7 @@ from tyro.conf import Positional
 
 from zoo.training import RunConfig
 
-Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada"]
+Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada", "copa", "winogrande", "story_cloze", "cbt_cn", "cbt_ne", "lama", "synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
 QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "blimp", "hellaswag", "piqa", "sciq")  # what `eval --quick` scores: the tasks that move for a 100M model
 TASKS_BY_CORPUS = {"tinystories": ("val", "blimp")}  # the default tasks of a corpus; any other gets them all (the knowledge sets mean nothing to a model of 4,096-token children's stories)
@@ -208,6 +208,7 @@ class EvalConfig:
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
+    synth: Path | None = None  # the directory of the synthetic sets for the synth_* tasks (`cli.py synth` writes them; default <data>/gpt/<dataset>/synthetic)
     wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<task>/<metric>, for a full evaluation only (WANDB_MODE=offline when unreachable)
     compile: bool = False  # compile the network for the scoring (kernel fusion, and the fused FlexAttention instead of its unfused eager version); passes are padded to a few widths so that it compiles a handful of times. Results agree with the eager ones to float rounding. Not for --hf
     quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, blimp, hellaswag, piqa, sciq (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
@@ -217,6 +218,32 @@ class EvalConfig:
             self.limit = self.limit or 500
             self.limit_tokens = self.limit_tokens or 2_000_000
             self.tasks = self.tasks or QUICK_TASKS
+
+
+@dataclass
+class SynthConfig:
+    """Build the synthetic evaluation sets (`synth.py`) from the validation split: JSONL files, shuffled, with a manifest of their SHA-256s. Prints the first items of each set, to read them."""
+
+    dataset: str = "fineweb-edu-4k"  # the corpus whose validation split supplies the filler, passages and prompts
+    n: int = 500  # items in each of kv, copy and repetition; lambada gets n / 4 per distance bucket (the fact and loop sets have fixed sizes)
+    seed: int = 0
+    block_size: int = 2048  # the context window the items must fit: a model with a shorter window skips the longer ones, and reports how many
+    show: int = 5  # items of each set to print
+    out: Path | None = None  # the directory of the sets (default <data>/gpt/<dataset>/synthetic)
+
+
+@dataclass
+class BaselineConfig:
+    """Score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the evaluation suite's text tasks, for comparison with our checkpoints (`baseline.py`). Skips `val`, `synth_copy` and `synth_loop`, whose data are in our tokenizer or corpus."""
+
+    model: str = "openai-community/gpt2"  # a causal LM on the Hub, its weights in the HF cache
+    tasks: tuple[Task, ...] = ()  # () = every task that the model can run
+    limit: int = 0  # > 0: only this many items per task, as `eval`
+    limit_tokens: int = 200_000  # > 0: the loss sets score only this many tokens
+    pg19_chars: int = 40_000  # characters of each PG-19 book, as `eval`
+    batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
+    synth: Path | None = None  # the synthetic sets (`cli.py synth` writes them), e.g. data/gpt/fineweb-edu-4k/synthetic
+    out: Path = Path("baseline.json")  # the results, saved after each task
 
 
 @dataclass
@@ -286,6 +313,6 @@ class SampleConfig:
     max_tokens: int = 200  # stops early at end-of-text
     temperature: float = 0.8  # 0 = greedy
     top_k: int | None = 40
+    repetition_penalty: float = 1.0  # > 1 discourages tokens already in the text (prompt included); 1 = off
     num_samples: int = 1  # generated as one batch
     seed: int = 0
-    repetition_penalty: float = 1.0  # > 1 discourages tokens already in the text (prompt included); 1 = off

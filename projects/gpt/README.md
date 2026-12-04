@@ -16,7 +16,7 @@ starting from the previous stage's checkpoint.
 uv run projects/gpt/cli.py prepare                       # download, train the tokenizer, write token shards
 uv run projects/gpt/cli.py mix                           # a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
 uv run projects/gpt/cli.py pretrain                      # pretrain; --max-steps, --dim, --n-layers, --block-size, ...
-uv run projects/gpt/cli.py sample <checkpoint> --prompt "Once upon a time"
+uv run projects/gpt/cli.py sample --ckpt <checkpoint> --prompt "Once upon a time"
 uv run projects/gpt/cli.py prepare-evals                 # download the evaluation sets (once)
 uv run projects/gpt/cli.py eval runs/gpt/<run id>        # score a run: loss sets, grammar, zero-shot multiple choice (see "Evaluation")
 uv run projects/gpt/cli.py fit-lr | fit-scaling | check-anneal | fit-shape | fit-optim   # analyse the scaling sweeps (see "Scaling laws" below)
@@ -32,7 +32,7 @@ dominated by the initial weights.
 | --- | --- |
 | `prepare` | Streams a dataset into temporary text shards, trains a byte-level BPE with gigatoken, encodes every shard and writes the token shards. `--dataset fineweb-edu` (default; the 10BT sample, 10,000 documents held out for validation, 32,768 tokens) or `fineweb-edu-4k` (the same text with a 4,096 vocabulary, its own corpus directory) or `tinystories`; `--max-docs` caps the training documents and `--max-tokens` the training tokens (about: it reads text until the rate measured on the tokenizer's documents reaches the count). |
 | `pretrain` | Trains on the corpus. Takes the vocabulary and end-of-text id from it. Checkpoints the best by `val/loss`. `--aspect A` sizes the model by `--n-layers` alone (width = A x layers), `--max-flops C` trains to a compute budget (steps = C / (FLOPs per token x `--global-batch`), at most one pass over the corpus), and `--lr-width-exp p` scales the peak LR by `(256 / width) ** p`, so one learning-rate rule covers a ladder of sizes. |
-| `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). |
+| `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). `--temperature 0` is greedy; `--repetition-penalty` > 1 discourages tokens already in the text. The tokenizer comes from the checkpoint's corpus build, or from the dataset's current build when that build is not on this machine. |
 | `fit-lr` | Scaling study, step 1: from the finished runs of a learning-rate sweep, the best peak LR at each width and one rule `LR*(width)`, with the flags to use it (`--steps 2500 5000` reads every run at those steps too: with a constant LR and an EMA a run's first k steps are a k-step run). |
 | `fit-scaling` | Scaling study, step 2: on a ladder sweep, seed noise, IsoFLOP profiles, the law `L(N, D) = E + A N^-alpha + B D^-beta` with bootstrap error bars and the compute-optimal split, and held-out checks (`--lr rule`: every size at the rule's LR instead of its best). |
 | `check-anneal` | Scaling study, step 3: constant LR with EMA against a run that anneals its LR to zero over the same steps. |
@@ -40,6 +40,8 @@ dominated by the initial weights.
 | `fit-optim` | Scaling study, optimizer settings: at equal compute, weight decay, AdamW beta2, warmup, tokens per step (with its learning rate), gradient clipping and a document mask of one size against the shape grid's run of that size. |
 | `prepare-evals` | Downloads the evaluation sets that are not in the HF cache (WikiText, PG-19, MMLU, ...) and saves the validation documents' URL and edu score (`validation/docs.json`) for the per-slice losses. |
 | `eval` | Scores checkpoints (run directories: their `last.ckpt`, EMA weights) on the evaluation suite below, offline; writes keyed reports in `eval/` and `eval/<task>/<metric>` to the run's W&B summary (full evaluations only). |
+| `synth` | Builds the synthetic evaluation sets from the validation split (`--n 500` items, `--seed`, `--block-size 2048`, `--show 5` items printed to read, `--out` for another directory): JSONL files and a `manifest.json` with their SHA-256s. No model or hand labels are involved. |
+| `baseline` | Scores a GPT-2-style Hugging Face model (`--model openai-community/gpt2`, from the HF cache) on the text tasks, with the same items and scoring as `eval`, for comparison: `--tasks`, `--limit`, `--limit-tokens`, `--synth` (the synthetic sets' directory), `--out` (`baseline.json`, saved after each task). Skips `val`, `synth_copy` and `synth_loop`, whose data are in our tokenizer or corpus. Accuracies and `bpb` compare across tokenizers; a per-token loss does not. |
 
 Logged metrics: `train/loss`, `train/tokens_seen` and `train/flops` (cumulative over all devices; `flops` counts
 matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss`, `val/bpb` (bits per UTF-8 byte,
@@ -94,7 +96,7 @@ Notes:
 
 ## Evaluation
 
-`prepare-evals` fetches what the HF cache lacks (WikiText, PG-19 and MMLU; the other sets were already cached) and, for FineWeb-Edu, saves the
+`prepare-evals` fetches what the HF cache lacks (WikiText, PG-19, MMLU, and the sets added later: COPA, Winogrande, StoryCloze, CBT and LAMA, which is 116 MB) and, for FineWeb-Edu, saves the
 validation documents' URL and edu score to the active build's `validation/docs.json`. For cache-only scoring, set
 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Use `--no-wandb` to skip publishing results.
 
@@ -120,6 +122,15 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
 | `blimp` | grammar: is the good sentence more likely than the bad one? 67 paradigms of 1,000 pairs | `acc`, overall, per `linguistics_term` (13) and per paradigm (local report only) |
 | `arc_easy`, `arc_challenge`, `hellaswag`, `piqa`, `sciq`, `mmlu` | zero-shot multiple choice (MMLU as cloze: the answer's text, not its letter) | `acc`, `acc_norm`, `bpb` of the correct answer, `chance` |
 | `lambada` | the last word of a passage | `acc` (greedy decoding gets the whole word), `ppl` of the word |
+| `copa`, `winogrande`, `story_cloze` | commonsense and discourse, as multiple choice: COPA's cause or effect (harness format: `<premise> because/therefore <choice>`; the 400 training items join the 100 validation ones, 500 in all, for a 2% standard error), Winogrande's referent (partial scoring: the rest of the sentence behind each option), the ending of a StoryCloze 2016 story (1,871) | the same as the other multiple-choice sets |
+| `cbt_cn`, `cbt_ne` | Children's Book Test: which of 10 candidates fills the blank in the 21st sentence after a 20-sentence story (common nouns; named entities). The whole sentence is scored per candidate (Radford et al.). 1,000 items evenly spaced over the test split (`CBT_ITEMS`), each a 10x story-length batch | the same; `chance` 0.1 |
+| `lama` | facts (LAMA T-REx): the relation's template with the subject and each of 10 candidate objects, scored as a sentence from the end-of-text token. 100 facts per relation (`LAMA_PER_RELATION`), from a Hub mirror of the 1.3M evidence sentences, de-duplicated | the same, `acc_macro` over relations (per relation in `subjects`, local report only) |
+| `synth_kv` | a value stated about one of three people (colour, town, pet or food), recalled after 0 to 1,536 tokens of prose (the nominal distance; each item's measured filler is in `distance_tokens`, up to 96 tokens short of it) | `acc` by distance (`buckets`: `d0`, `d256`, `d512`, `d1024`, `d1536`), `chance` 1/3 |
+| `synth_copy` | a random token sequence (ids, never words), then its first k tokens again: the token that follows, for sequences of 32 to 512 tokens | `acc` by length (`L32` to `L512`), `chance` 1/4 |
+| `synth_fact` | twenty common facts (capitals, chemical symbols, young animals), four candidates of equal token count: a sanity floor, since LAMA is the factual test | `acc`, `chance` 1/4 |
+| `synth_repetition` | a sentence after an unrelated control sentence (0 copies) and after 1 to 5 copies of itself | `gain_bits`, the bits per token that the copies save against the control (with `gain_bits_se`, and `gain_by_copies`); `base_bits` and `copy_bits` per token |
+| `synth_loop` | 32 validation prompts of 64 tokens, then 128 greedy tokens: how much the model repeats itself | `rep4` (share of 4-grams already seen), `distinct2`, `looped` (share whose last 32 tokens occurred earlier in the continuation) |
+| `synth_lambada` | the last word of a prose passage of up to 1,500 tokens whose earlier occurrence is in the passage: a word that a trigram model of the training data does not predict from its two previous tokens | `acc` and `ppl` of the word, by distance to the earlier occurrence in words (`lt30`, `30to99`, `100to299`, `300plus`; approximate) |
 
 - **Conventions.** Every prompt starts behind an end-of-text token, as a document does in training; the prompts and answers are the lm-evaluation-harness ones
   (`Question: ...\nAnswer:`, HellaSwag's cleaned context). Long continuations use a rolling window with up to `block_size`
@@ -127,6 +138,7 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
   The `bpb` of the correct answer is smooth while the accuracy is still at chance, which is what a scaling-law fit needs. Loss sets are scored as in training, in windows of `block_size`
   tokens (a model never sees more context than it was trained with), and their `bpb` is the training `val/bpb` formula.
 - **Noise.** Every accuracy has its binomial standard error (`acc_se`): about 1.4% on a 1,000-item set, 0.5% on HellaSwag, 0.2% on BLiMP. A difference under two standard errors is not a result.
+- **Synthetic sets.** `cli.py synth` writes them to `<DATA_ROOT>/gpt/<dataset>/synthetic/` (`--out` changes it): 500 items each of kv, copy and repetition, 125 per lambada distance, 20 facts and 32 loop prompts. The sets are shuffled, so `--limit` takes a random sample, and `manifest.json` gives each file's SHA-256 and the counts requested, built and available. An eval reads a set only when its digest still matches the manifest, and records it in the result. Items are built to fit `--block-size` (2048 by default): a model with a shorter window skips the longer ones and reports how many. A kv item's bucket is its nominal distance; its measured filler, which lies 0 to 96 tokens under that, is kept as `distance_tokens`. The lambada trigram model counts the first 20M training tokens (`LM_TOKENS`), and a candidate is kept only when that model gives its target a geometric-mean probability of at most 0.02 (`LOCAL_MAX_P`). The sets are for seeing what a model does with long-range context, not a leaderboard: at 100 items the standard error is about 5 points.
 - **Long answers.** An item whose longest answer fills the window cannot be scored by that model, so it is left out and counted in `skipped` (PIQA has recipes of 300 tokens: one of
   the first 500 items against a 256-token window, none at 1,024). A prompt longer than the window loses its start.
 - **Checked.** On a finished TinyStories run `loss_2m` equals the logged `val/loss` to 1e-4, and the two scoring paths (windows; padded prompt + answer batches) agree to 2e-6. On a random

@@ -8,7 +8,17 @@ Loss sets (windows of `block_size` tokens, exactly as `val/loss` is measured, do
 Likelihood sets (a prompt, then each answer as its continuation, all behind an end-of-text token, as a document starts):
   blimp      grammar: is the good sentence more likely than the bad one? overall, per phenomenon and per paradigm
   arc_easy, arc_challenge, mmlu (as cloze: the answer text, not its letter), hellaswag, piqa, sciq
+  copa, winogrande, story_cloze   commonsense and discourse: the cause or effect, the referent, the ending of a five-sentence story
+  cbt_cn, cbt_ne   Children's Book Test: which of 10 words fills the blank in the 21st sentence of a story (common nouns, named entities)
+  lama       facts (LAMA T-REx): which of 10 objects completes "<subject> is located in ...", per relation
   lambada    the last word of a passage: greedy accuracy, and perplexity of the word
+Synthetic sets (`cli.py synth` builds them from the validation split, with SHA-256s that every read checks; see synth.py):
+  synth_kv          a value stated about one of three people, recalled after a filler of 0 to 1,536 tokens: by distance
+  synth_copy        a random token sequence, then its first k tokens again: the token that follows, by sequence length
+  synth_fact        twenty common facts (capitals, symbols, young animals), four candidates each: a sanity floor
+  synth_repetition  bits per token of a sentence after 1 to 5 copies of itself, against a control sentence: the copy gain
+  synth_loop        greedy continuations of 128 tokens: repeated 4-grams, distinct bigrams, the share that loop
+  synth_lambada     the last word of a passage whose previous occurrence is far back: by distance, in words
 
 Every set reports what it can of `loss` (nats per token), `bpb` (bits per UTF-8 byte: comparable across tokenizers),
 `acc`. For a multiple-choice set `acc` picks the answer with the highest total log-probability and `acc_norm` the
@@ -32,8 +42,9 @@ from urllib.parse import urlparse
 import numpy as np
 import torch
 import torch.nn.functional as F
+import synth
 from config import ALL_TASKS, TASKS_BY_CORPUS, EvalConfig, PrepareEvalsConfig
-from data import SPECIALS, checkpoint_corpus, corpus_dir, load_meta, load_tokenizer, val_window_ids
+from data import SPECIALS, checkpoint_corpus, corpus_dir, corpus_root, load_meta, load_tokenizer, val_window_ids
 from filelock import FileLock
 from pretrain import LitGPT
 from tqdm import tqdm
@@ -51,6 +62,8 @@ HUB_FILES = {
     "wikitext": ("EleutherAI/wikitext_document_level", "wikitext-2-raw-v1/wikitext-2-raw-v1-test.parquet"),  # 60 articles; WikiText-103's test is the same text
     "pg19": ("emozilla/pg19-test", "data/test-00000-of-00001-29a571947c0b5ccc.parquet"),  # the 100 test books
     "mmlu": ("cais/mmlu", "all/test-00000-of-00001.parquet"),  # 14,042 questions in 57 subjects
+    "story_cloze": ("juletxara/xstory_cloze", ["spring2016.val.en.tsv.split_20_80_eval.tsv", "spring2016.val.en.tsv.split_20_80_train.tsv"]),  # StoryCloze 2016 validation (1,871 stories), as two files of a 80/20 split
+    "lama": ("manuelberger/lama-trex", ["data/train-00000-of-00002-fd8eaeb382103c07.parquet", "data/train-00001-of-00002-1809876b715277aa.parquet"]),  # LAMA T-REx: 1.3M evidence sentences of the facts, 116 MB
 }
 # Evaluation sets that load through `datasets`: (repo, config, split).
 HF_DATASETS = {
@@ -60,7 +73,14 @@ HF_DATASETS = {
     "piqa": ("baber/piqa", None, "validation"),
     "sciq": ("allenai/sciq", None, "test"),
     "lambada": ("EleutherAI/lambada_openai", "en", "test"),
+    "copa": ("aps/super_glue", "copa", "train+validation"),  # 500 items: zero-shot, so the 400 training ones are as good as the 100 validation ones, with a standard error of 2% instead of 5%
+    "winogrande": ("allenai/winogrande", "winogrande_xl", "validation"),
+    "cbt_cn": ("cam-cst/cbt", "CN", "test"),
+    "cbt_ne": ("cam-cst/cbt", "NE", "test"),
 }
+CBT_ITEMS = 1000  # CBT items scored per set, evenly spaced over the test split: each has 10 candidates behind a 20-sentence story, so all 2,500 would cost more than the rest of the suite
+LAMA_PER_RELATION = 100  # facts per relation (41 relations, in a seeded order), so that no relation dominates
+LAMA_CANDIDATES = 10  # the object and up to 9 others of the same relation
 BLIMP = """adjunct_island anaphor_gender_agreement anaphor_number_agreement animate_subject_passive animate_subject_trans causative
 complex_NP_island coordinate_structure_constraint_complex_left_branch coordinate_structure_constraint_object_extraction
 determiner_noun_agreement_1 determiner_noun_agreement_2 determiner_noun_agreement_irregular_1 determiner_noun_agreement_irregular_2
@@ -85,23 +105,30 @@ DOMAIN_NAMES = ("wikipedia", "edu", "gov", "org", "com", "net", "other")
 # --- fetching ---------------------------------------------------------------------------------------------------------
 
 
-def hub_file(task: str, *, download: bool = False) -> Path:
-    """The local path of a Hub file of `HUB_FILES` (downloaded to the HF cache first when `download`)."""
+def hub_files(task: str, *, download: bool = False) -> list[Path]:
+    """The local paths of the Hub files of `HUB_FILES` (downloaded to the HF cache first when `download`)."""
     from huggingface_hub import hf_hub_download
 
-    repo, name = HUB_FILES[task]
-    try:
-        return Path(hf_hub_download(repo, name, repo_type="dataset", local_files_only=not download))
-    except Exception as e:  # not cached: LocalEntryNotFoundError, whose module has moved between versions
-        if download:
-            raise
-        raise SystemExit(f"{task} ({repo}) is not in the HF cache: run `uv run projects/gpt/cli.py prepare-evals` first ({type(e).__name__})") from None
+    repo, names = HUB_FILES[task]
+    paths = []
+    for name in [names] if isinstance(names, str) else names:
+        try:
+            paths.append(Path(hf_hub_download(repo, name, repo_type="dataset", local_files_only=not download)))
+        except Exception as e:  # not cached: LocalEntryNotFoundError, whose module has moved between versions
+            if download:
+                raise
+            raise SystemExit(f"{task} ({repo}) is not in the HF cache: run `uv run projects/gpt/cli.py prepare-evals` first ({type(e).__name__})") from None
+    return paths
 
 
-def read_parquet(path: Path) -> dict[str, list]:
+def hub_file(task: str, *, download: bool = False) -> Path:
+    return hub_files(task, download=download)[0]
+
+
+def read_parquet(path: Path, columns: list[str] | None = None) -> dict[str, list]:
     import pyarrow.parquet as pq
 
-    return pq.read_table(path).to_pydict()
+    return pq.read_table(path, columns=columns).to_pydict()
 
 
 def hf_dataset(task: str, config: str | None = None):
@@ -128,7 +155,7 @@ def prepare_evals(cfg: PrepareEvalsConfig) -> None:
     from prepare import SOURCES
 
     for task in HUB_FILES:
-        print(f"{task}: {hub_file(task, download=True)}")
+        print(f"{task}: {', '.join(map(str, hub_files(task, download=True)))}")
     for task in HF_DATASETS:
         ds = hf_dataset(task)
         print(f"{task}: {len(ds):,} items")
@@ -487,13 +514,87 @@ def hellaswag_clean(text: str) -> str:
     return re.sub(r"\[.*?\]", "", text).replace("  ", " ")
 
 
+def copa_items(rows) -> list:
+    """lm-evaluation-harness COPA: the premise without its full stop, then "because" (cause) or "therefore" (effect), then the choice with a lower-case start."""
+    lower = lambda s: s[:1].lower() + s[1:]
+    return [(r["premise"].strip()[:-1] + {"cause": " because", "effect": " therefore"}[r["question"]], [lower(r["choice1"]), lower(r["choice2"])], int(r["label"]), "") for r in rows]
+
+
+def winogrande_items(rows) -> list:
+    """Partial scoring (as the harness does): the sentence up to the blank with each option put in is the context of the rest of the sentence, so the prompt is a list, one per answer."""
+    items = []
+    for r in rows:
+        i = r["sentence"].index("_")
+        rest = r["sentence"][i + 1 :].strip()
+        items.append(([r["sentence"][:i].strip() + " " + r[o] for o in ("option1", "option2")], [rest, rest], int(r["answer"]) - 1, ""))
+    return items
+
+
+def story_cloze_items(rows) -> list:
+    return [(" ".join(r[f"input_sentence_{i}"] for i in range(1, 5)), [r["sentence_quiz1"], r["sentence_quiz2"]], int(r["answer_right_ending"]) - 1, "") for r in rows]
+
+
+def cbt_clean(text: str) -> str:
+    """CBT is tokenized Penn-Treebank style ("do n't", "-LRB-", "` word ' ", " ."): put the text back together as it was written."""
+    for a, b in (("-LRB- ", "("), (" -RRB-", ")"), ("-LSB- ", "["), (" -RSB-", "]"), ("-LCB- ", "{"), (" -RCB-", "}")):
+        text = text.replace(a, b)
+    text = re.sub(r"(?<!\S)`\s*", '"', text)  # an opening quote hugs the next word
+    text = re.sub(r"\s+'(?!\S)", '"', text)  # a closing one the previous
+    text = re.sub(r"\s+([.,;:!?])", r"\1", text)
+    return re.sub(r"\s+(n't|'s|'ll|'re|'ve|'d|'m)\b", r"\1", text)
+
+
+def cbt_items(rows) -> list:
+    """The story, then the 21st sentence once per candidate with the blank filled in: the whole sentence is scored (Radford et al., GPT-2)."""
+    items = []
+    for r in rows:
+        question = cbt_clean(r["question"])
+        items.append((cbt_clean(" ".join(r["sentences"])), [question.replace("XXXXX", o) for o in r["options"]], list(r["options"]).index(r["answer"]), ""))
+    return items
+
+
+def lama_items(facts: dict[str, list]) -> list:
+    """LAMA T-REx facts as cloze: the relation's template with the subject and each candidate object put in, scored as a whole sentence behind nothing but the end-of-text token. One fact per (subject, relation, object) of the many evidence
+    sentences, `LAMA_PER_RELATION` per relation in a seeded order; the candidates are the object and up to 9 others of the relation, seeded by it. The group is the relation: `acc_macro` averages over them."""
+    seen, by_rel = set(), defaultdict(list)
+    for sub_uri, rel, obj_uri, sub, obj, template in zip(*(facts[k] for k in ("sub_uri", "predicate_id", "obj_uri", "sub_label", "obj_label", "template"))):
+        if sub and obj and template and (key := (sub_uri, rel, obj_uri)) not in seen:
+            seen.add(key)
+            by_rel[rel].append((sub, obj, template))
+    items = []
+    for rel, rows in sorted(by_rel.items()):
+        rng = np.random.default_rng(int(hashlib.sha256(rel.encode()).hexdigest()[:8], 16))
+        objects = sorted({o for _, o, _ in rows})
+        if len(objects) < 2:  # a single candidate is always right: nothing to score
+            continue
+        for i in rng.permutation(len(rows))[:LAMA_PER_RELATION]:
+            sub, obj, template = rows[i]
+            others = [o for o in objects if o != obj]
+            cands = [obj] + [others[j] for j in rng.permutation(len(others))[: LAMA_CANDIDATES - 1]]
+            sentences = [re.sub(r"\s+([.,;:!?])$", r"\1", template.replace("[X]", sub).replace("[Y]", c)) for c in cands]
+            items.append(("", sentences, 0, rel))
+    order = np.random.default_rng(0).permutation(len(items))  # `--limit` takes a sample across the relations, not the first of them
+    return [items[i] for i in order]
+
+
 def load_mc(task: str, limit: int) -> list[tuple[str, list[str], int, str]]:
     """(prompt, answers, index of the correct answer, group) per item, in the lm-evaluation-harness formats."""
     if task == "mmlu":
         d = read_parquet(hub_file("mmlu"))
         items = [(f"Question: {q}\nAnswer:", list(c), a, s) for q, c, a, s in zip(d["question"], d["choices"], d["answer"], d["subject"])]
+    elif task == "lama":
+        cols = ["sub_uri", "predicate_id", "obj_uri", "sub_label", "obj_label", "template"]
+        parts = [read_parquet(p, cols) for p in hub_files("lama")]
+        items = lama_items({k: sum((p[k] for p in parts), []) for k in cols})
+    elif task == "story_cloze":
+        import csv
+
+        rows = [r for p in hub_files("story_cloze") for r in csv.DictReader(p.open(encoding="utf-8"), delimiter="\t")]
+        items = story_cloze_items(rows)
     else:
         ds = hf_dataset(task)
+        if task.startswith("cbt"):
+            ds = ds.select(np.linspace(0, len(ds) - 1, min(CBT_ITEMS, len(ds))).astype(int).tolist())  # evenly spaced: the split is in book order
         if limit:
             ds = ds.select(range(min(limit, len(ds))))
         if task in ("arc_easy", "arc_challenge"):
@@ -502,6 +603,12 @@ def load_mc(task: str, limit: int) -> list[tuple[str, list[str], int, str]]:
             items = [(hellaswag_clean(r["activity_label"] + ": " + r["ctx_a"] + " " + r["ctx_b"].capitalize()), [hellaswag_clean(e) for e in r["endings"]], int(r["label"]), "") for r in ds]
         elif task == "piqa":
             items = [(f"Question: {r['goal']}\nAnswer:", [r["sol1"], r["sol2"]], int(r["label"]), "") for r in ds]
+        elif task == "copa":
+            items = copa_items(ds)
+        elif task == "winogrande":
+            items = winogrande_items(ds)
+        elif task.startswith("cbt"):
+            items = cbt_items(ds)
         elif task == "sciq":
             items = [(f"{r['support'].lstrip()}\nQuestion: {r['question']}\nAnswer:".strip(), [r["distractor1"], r["distractor2"], r["distractor3"], r["correct_answer"]], 3, "") for r in ds]
         else:
@@ -513,16 +620,18 @@ def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
     ctxs, conts, nbytes, items, skipped = [], [], [], [], 0
     for item in load_mc(task, cfg.limit):
         prompt, answers, _, _ = item
-        c = [sc.eot] + sc.encode(prompt)
-        ks = [sc.encode(" " + a) for a in answers]
+        prompts = prompt if isinstance(prompt, list) else [prompt] * len(answers)  # Winogrande: a context per answer
+        lead = " " if prompts[0] else ""  # a sentence scored from the end-of-text token alone (LAMA) starts as a document does
+        cs = [[sc.eot] + sc.encode(p) for p in prompts]
+        ks = [sc.encode(lead + a) for a in answers]
         if max(map(len, ks)) >= sc.bs:  # an answer as long as the window leaves no room for a context (PIQA has recipes of 300 tokens): no model of this window can score the item, so it is left out
             skipped += 1
             continue
         items.append(item)
-        for a, k in zip(answers, ks):
+        for a, c, k in zip(answers, cs, ks):
             ctxs.append(c)
             conts.append(k)
-            nbytes.append(len((" " + a).encode("utf-8")))
+            nbytes.append(len((lead + a).encode("utf-8")))
     lp, _ = sc.score(ctxs, conts, task)
     nbytes = np.array(nbytes, dtype=float)
     hits, hits_norm, gold_nll, gold_bytes, chance = [], [], 0.0, 0.0, 0.0
@@ -539,7 +648,7 @@ def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
     n = len(items)
     acc, acc_norm = float(np.mean(hits)), float(np.mean(hits_norm))
     report = {"n": n, "skipped": skipped, "chance": chance / n, "acc": acc, "acc_se": se(acc, n), "acc_norm": acc_norm, "acc_norm_se": se(acc_norm, n), "bpb": float(gold_nll / LN2 / gold_bytes)}
-    if len(by_group) > 1:  # mmlu: the 57 subjects
+    if len(by_group) > 1:  # mmlu: the 57 subjects; lama: the relations
         report["acc_macro"] = float(np.mean([np.mean(v) for v in by_group.values()]))
         report["subjects"] = {g: {"n": len(v), "acc": float(np.mean(v))} for g, v in sorted(by_group.items())}
     return report
@@ -580,6 +689,136 @@ def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
     return {"n": len(texts), "acc": acc, "acc_se": se(acc, len(texts)), "ppl": float(np.exp(-lp.mean())), "loss": float(-lp.mean())}
 
 
+# --- synthetic sets (synth.py) -----------------------------------------------------------------------------------------
+
+
+def synth_set(sc: Scorer, task: str, cfg: EvalConfig) -> tuple[list[dict], str]:
+    """The items of one synthetic set (the first `limit` of them: the sets are shuffled), checked against the manifest. The
+    sets hold token ids and were built with one tokenizer, so the tokenizer this scorer uses must be that one."""
+    root = cfg.synth or corpus_root(sc.cfg.dataset) / "synthetic"
+    items, digest = synth.read(root, task, "uv run projects/gpt/cli.py synth")
+    built_with = json.loads((root / "manifest.json").read_text())["tokenizer_sha256"]
+    if (path := tokenizer_file(sc)) is not None and hashlib.sha256(path.read_bytes()).hexdigest() != built_with:
+        raise SystemExit(f"{task} in {root} was built with another tokenizer than {path}: run `uv run projects/gpt/cli.py synth` for this corpus")
+    if not items:
+        raise SystemExit(f"{task} in {root} has no items")
+    return (items[: cfg.limit] if cfg.limit else items), digest
+
+
+def tokenizer_file(sc: Scorer) -> Path | None:
+    """The tokenizer file that `Scorer` loaded (its pinned build, or the current build's when that is missing); None for a
+    scorer with no corpus, such as the Hugging Face baseline."""
+    if sc.root is None:
+        return None
+    path = sc.root / "tokenizer.json"
+    return path if path.is_file() else corpus_dir(sc.cfg.dataset) / "tokenizer.json"
+
+
+def task_synth_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
+    """Multiple choice by total log-probability: kv, copy and fact. An item whose prompt and longest candidate do not fit this
+    model's window is skipped and counted, rather than scored on a truncated context."""
+    items, digest = synth_set(sc, task, cfg)
+    ctxs, conts, keys, skipped = [], [], [], 0
+    for it in items:
+        if "prompt_ids" in it:
+            ctx, answers = [sc.eot, *it["prompt_ids"]], [list(a) for a in it["candidate_ids"]]
+        else:
+            ctx, answers = [sc.eot, *sc.encode(it["prompt"])], [sc.encode(a) for a in it["candidates"]]
+        if not synth.fits(sc.bs, len(ctx) - 1, [len(a) for a in answers]):
+            skipped += 1
+            continue
+        keys.append((len(conts), len(answers), it["gold"], it["meta"]["bucket"]))
+        ctxs += [ctx] * len(answers)
+        conts += answers
+    if not keys:
+        raise SystemExit(f"{task}: no item fits a window of {sc.bs} tokens")
+    lp, _ = sc.score(ctxs, conts, task)
+    hits, chance, by = [], 0.0, defaultdict(list)
+    for start, k, gold, bucket in keys:
+        hit = int(np.argmax(lp[start : start + k])) == gold
+        hits.append(hit)
+        chance += 1 / k
+        by[bucket].append(hit)
+    n = len(hits)
+    acc = float(np.mean(hits))
+    return {
+        "n": n, "skipped": skipped, "chance": chance / n, "acc": acc, "acc_se": se(acc, n), "set_sha256": digest,
+        "buckets": {b: {"n": len(v), "acc": float(np.mean(v))} for b, v in sorted(by.items())},
+    }
+
+
+def task_synth_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
+    """The target word, greedily (every token the argmax), and its perplexity; by the distance to its earlier occurrence."""
+    items, digest = synth_set(sc, "synth_lambada", cfg)
+    ctxs, conts, buckets, skipped = [], [], [], 0
+    for it in items:
+        ctx, cont = [sc.eot, *sc.encode(it["prompt"])], sc.encode(it["candidates"][it["gold"]])
+        if not synth.fits(sc.bs, len(ctx) - 1, [len(cont)]):
+            skipped += 1
+            continue
+        ctxs.append(ctx)
+        conts.append(cont)
+        buckets.append(it["meta"]["bucket"])
+    if not ctxs:
+        raise SystemExit(f"synth_lambada: no item fits a window of {sc.bs} tokens")
+    lp, ok = sc.score(ctxs, conts, "synth_lambada")
+    by = defaultdict(list)
+    for b, hit, nll in zip(buckets, ok, -lp):
+        by[b].append((bool(hit), float(nll)))
+    n, acc = len(ok), float(ok.mean())
+    return {
+        "n": n, "skipped": skipped, "acc": acc, "acc_se": se(acc, n), "ppl": float(np.exp(-lp.mean())), "set_sha256": digest,
+        "buckets": {b: {"n": len(v), "acc": float(np.mean([h for h, _ in v])), "ppl": float(np.exp(np.mean([x for _, x in v])))} for b, v in sorted(by.items())},
+    }
+
+
+def task_synth_repetition(sc: Scorer, cfg: EvalConfig) -> dict:
+    """How much copies of a sentence help predict it: bits per token after a control sentence (0 copies) minus bits per token
+    after 1..COPIES copies of itself, averaged over the copies, with a standard error over the items."""
+    items, digest = synth_set(sc, "synth_repetition", cfg)
+    ctxs, conts, lengths, skipped = [], [], [], 0
+    for it in items:
+        cont = sc.encode(" " + it["sentence"])
+        texts = [it["control"]] + [" ".join([it["sentence"]] * k) for k in range(1, synth.COPIES + 1)]
+        cs = [[sc.eot, *sc.encode(t)] for t in texts]
+        if not all(synth.fits(sc.bs, len(c) - 1, [len(cont)]) for c in cs):
+            skipped += 1
+            continue
+        lengths.append(len(cont))
+        ctxs += cs
+        conts += [cont] * len(cs)
+    if not lengths:
+        raise SystemExit(f"synth_repetition: no item fits a window of {sc.bs} tokens")
+    lp, _ = sc.score(ctxs, conts, "synth_repetition")
+    bits = -lp.reshape(len(lengths), synth.COPIES + 1) / LN2 / np.array(lengths, dtype=float)[:, None]
+    gain = bits[:, :1] - bits[:, 1:]  # per copy count: bits per token saved against the control
+    item_gain = gain.mean(axis=1)
+    n = len(lengths)
+    return {
+        "n": n, "skipped": skipped, "gain_bits": float(item_gain.mean()),
+        "gain_bits_se": float(item_gain.std(ddof=1) / math.sqrt(n)) if n > 1 else 0.0,
+        "base_bits": float(bits[:, 0].mean()), "copy_bits": float(bits[:, -1].mean()),
+        "gain_by_copies": {str(k): float(gain[:, k - 1].mean()) for k in range(1, synth.COPIES + 1)}, "set_sha256": digest,
+    }
+
+
+def task_synth_loop(sc: Scorer, cfg: EvalConfig) -> dict:
+    """Greedy continuations of validation prompts: how often they repeat 4-grams, how many distinct bigrams they hold, and
+    how often their last 32 tokens occurred earlier in them (a loop)."""
+    items, digest = synth_set(sc, "synth_loop", cfg)
+    prompts = torch.tensor([it["prompt_ids"] for it in items], device=sc.device)
+    with torch.inference_mode(), torch.autocast(sc.device.type, torch.bfloat16, enabled=sc.bf16):
+        out = sc.net.generate(prompts, synth.LOOP_NEW_TOKENS, 0.0)
+    rows = out[:, prompts.shape[1] :].tolist()
+    stats = np.array([synth.repetition_stats(r) for r in rows])
+    loops = np.array([synth.looped(r) for r in rows], dtype=float)
+    n, rep4, loop = len(rows), stats[:, 0], float(loops.mean())
+    return {
+        "n": n, "new_tokens": synth.LOOP_NEW_TOKENS, "rep4": float(rep4.mean()), "rep4_se": float(rep4.std(ddof=1) / math.sqrt(n)) if n > 1 else 0.0,
+        "distinct2": float(stats[:, 1].mean()), "looped": loop, "looped_se": se(loop, n), "set_sha256": digest,
+    }
+
+
 # --- running ----------------------------------------------------------------------------------------------------------
 
 
@@ -595,6 +834,14 @@ def run_task(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
             return task_blimp(sc, cfg)
         case "lambada":
             return task_lambada(sc, cfg)
+        case "synth_kv" | "synth_copy" | "synth_fact":
+            return task_synth_mc(sc, task, cfg)
+        case "synth_lambada":
+            return task_synth_lambada(sc, cfg)
+        case "synth_repetition":
+            return task_synth_repetition(sc, cfg)
+        case "synth_loop":
+            return task_synth_loop(sc, cfg)
         case _:
             return task_mc(sc, task, cfg)
 
@@ -618,10 +865,15 @@ def summary_line(task: str, r: dict) -> str:
     for key in ("acc", "acc_norm"):
         if key in r:
             parts.append(f"{key} {r[key]:.4f}" + (f" ± {r[key + '_se']:.4f}" if key + "_se" in r else ""))
+    for key in ("gain_bits", "base_bits", "copy_bits", "rep4", "distinct2", "looped"):
+        if key in r:
+            parts.append(f"{key} {r[key]:.4f}" + (f" ± {r[key + '_se']:.4f}" if key + "_se" in r else ""))
     if "chance" in r:
         parts.append(f"(chance {r['chance']:.2f}, n {r['n']:,}" + (f", {r['skipped']} too long for the window" if r.get("skipped") else "") + ")")
     elif "tokens" in r:
         parts.append(f"({r['tokens']:,} tokens)")
+    elif "n" in r and task.startswith("synth"):
+        parts.append(f"(n {r['n']:,}" + (f", {r['skipped']} too long for the window" if r.get("skipped") else "") + ")")
     return f"  {task:<14}" + "  ".join(parts)
 
 
@@ -721,6 +973,9 @@ def run_eval(cfg: EvalConfig) -> None:
             raise RuntimeError(f"{path} changed while loading; evaluate a stable checkpoint")
         mc = module.cfg
         tasks = cfg.tasks or TASKS_BY_CORPUS.get(mc.dataset, ALL_TASKS)
+        if not cfg.tasks and not (cfg.synth or corpus_root(mc.dataset) / "synthetic" / "manifest.json").is_file():
+            print("no synthetic sets for this corpus (`cli.py synth` builds them): skipping the synth_* tasks")
+            tasks = [t for t in tasks if not t.startswith("synth")]
         run_dir = path.parent.parent if path.parent.name == "checkpoints" else path.parent
         print(f"{run_dir.name}: {mc.n_layers} layers x {mc.dim}, {mc.n_params / 1e6:.2f}M parameters ({mc.n_params_body / 1e6:.2f}M outside the embedding), {module.tokens_seen:,} tokens, {mc.dataset}; tasks {', '.join(tasks)}")
         sc = Scorer(module, cfg.batch_tokens)

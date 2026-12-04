@@ -1,4 +1,5 @@
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +13,9 @@ import cli
 import data
 import pretrain
 from config import Config, EvalConfig, PrepareConfig
-from evals import Scorer, eval_identity, run_eval, save_task
+import evals
+import synth
+from evals import Scorer, cbt_clean, cbt_items, copa_items, eval_identity, lama_items, run_eval, save_task, story_cloze_items, task_mc, winogrande_items
 from model import Llama
 from prepare import prepare_corpus
 from scaling import Run, tuned_runs
@@ -140,6 +143,77 @@ class GPTTests(unittest.TestCase):
             self.assertEqual(data.corpus_dir(cfg.dataset), snapshot)
             pinned = Config(corpus_build=str(snapshot.relative_to(root)))
             self.assertEqual(data.checkpoint_corpus(pinned), snapshot)
+
+    def test_tokenizer_falls_back_to_the_current_build_when_the_pinned_one_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data, "DATA_ROOT", Path(tmp)):
+            root = data.corpus_root("ds")
+            build = root / ".builds" / "here"
+            build.mkdir(parents=True)
+            (root / "current").symlink_to(build.relative_to(root))
+            (build / "tokenizer.json").write_text("{}")
+            seen = []
+            with patch.object(data.gt, "Tokenizer", side_effect=seen.append):
+                data.load_tokenizer("ds", root=root / ".builds" / "gone")  # a build that only the training machine has
+                data.load_tokenizer("ds", root=build)
+            self.assertEqual([s.resolve() for s in seen], [(build / "tokenizer.json").resolve()] * 2)
+
+    def test_repetition_penalty_divides_positive_and_multiplies_negative_logits_of_seen_tokens(self):
+        model = Llama(Config(vocab_size=6, dim=16, head_dim=8, n_layers=1, block_size=8, eot_id=5)).eval()
+        fixed = torch.tensor([[3.0, 2.0, -1.0, -2.0, 0.5, -9.0]])
+        model.logits = lambda h: fixed.clone()  # token 0 leads; tokens 0 (positive) and 2 (negative) are in the prompt
+        prompt = torch.tensor([[0, 2]])
+        self.assertEqual(model.generate(prompt, 1, temperature=0)[0, -1].item(), 0)
+        self.assertEqual(model.generate(prompt, 1, temperature=0, repetition_penalty=1.0)[0, -1].item(), 0)
+        self.assertEqual(model.generate(prompt, 1, temperature=0, repetition_penalty=2.0)[0, -1].item(), 1)  # 0 -> 1.5 < 2
+        self.assertEqual(model.generate(prompt, 1, temperature=0, repetition_penalty=1e6)[0, -1].item(), 1)
+
+    def test_public_task_items_follow_the_harness_formats(self):
+        copa = copa_items([{"premise": "The man turned on the faucet.", "choice1": "The toilet filled with water.", "choice2": "Water flowed from the spout.", "question": "effect", "label": 1},
+                           {"premise": "My body cast a shadow.", "choice1": "The sun was rising.", "choice2": "The grass was cut.", "question": "cause", "label": 0}])
+        self.assertEqual(copa[0], ("The man turned on the faucet therefore", ["the toilet filled with water.", "water flowed from the spout."], 1, ""))
+        self.assertEqual(copa[1][0], "My body cast a shadow because")
+        (prompts, answers, gold, _), = winogrande_items([{"sentence": "Sarah was a much better surgeon than Maria so _ always got the easier cases.", "option1": "Sarah", "option2": "Maria", "answer": "2"}])
+        self.assertEqual(prompts, ["Sarah was a much better surgeon than Maria so Sarah", "Sarah was a much better surgeon than Maria so Maria"])
+        self.assertEqual((answers, gold), (["always got the easier cases."] * 2, 1))
+        sc = story_cloze_items([{"input_sentence_1": "A.", "input_sentence_2": "B.", "input_sentence_3": "C.", "input_sentence_4": "D.", "sentence_quiz1": "x.", "sentence_quiz2": "y.", "answer_right_ending": "2"}])
+        self.assertEqual(sc, [("A. B. C. D.", ["x.", "y."], 1, "")])
+        self.assertEqual(cbt_clean("-LRB- 3 -RRB- She said , ` I do n't know , ' and left ."), '(3) She said, "I don\'t know," and left.')
+        (story, endings, gold, _), = cbt_items([{"sentences": ["One .", "Two ."], "question": "The XXXXX ran ? '", "options": ["cat", "dog"], "answer": "dog"}])
+        self.assertEqual((story, endings, gold), ("One. Two.", ['The cat ran?"', 'The dog ran?"'], 1))
+
+    def test_lama_items_are_deduplicated_per_fact_and_keep_the_object_first(self):
+        n = 30
+        facts = {"sub_uri": [f"s{i % n}" for i in range(2 * n)], "predicate_id": ["P1"] * (2 * n), "obj_uri": [f"o{i % n}" for i in range(2 * n)],
+                 "sub_label": [f"Sub{i % n}" for i in range(2 * n)], "obj_label": [f"Obj{i % n}" for i in range(2 * n)], "template": ["[X] is located in [Y] ."] * (2 * n)}  # every fact twice
+        items = lama_items(facts)
+        self.assertEqual(len(items), n)
+        prompt, sentences, gold, rel = items[0]
+        self.assertEqual((prompt, gold, rel, len(sentences)), ("", 0, "P1", 10))
+        self.assertTrue(sentences[0].endswith(" is located in " + sentences[0].split(" is located in ")[1]) and sentences[0].endswith("."))
+        self.assertEqual(len({s.split(" is located in ")[1] for s in sentences}), 10)
+        self.assertEqual(lama_items(facts), items)  # seeded
+
+    def test_task_mc_scores_a_context_per_answer_and_no_space_after_an_empty_prompt(self):
+        class Fake:
+            eot, bs = 0, 64
+            seen = []
+
+            def encode(self, text):
+                return [ord(c) % 50 + 1 for c in text]
+
+            def score(self, ctxs, conts, label):
+                self.seen = list(zip(ctxs, conts))
+                return np.array([-1.0, -3.0, -2.0, -2.5]), np.zeros(4, dtype=bool)
+
+        sc = Fake()
+        items = [(["ab", "cd"], ["x", "x"], 0, ""), ("", ["ef", "gh"], 1, "R")]
+        with patch("evals.load_mc", return_value=items):
+            result = task_mc(sc, "winogrande", EvalConfig(ckpts=()))
+        (c0, k0), (c1, k1), (c2, k2), (c3, k3) = sc.seen
+        self.assertEqual((c0, c1), ([0] + sc.encode("ab"), [0] + sc.encode("cd")))
+        self.assertEqual((k0, k1), (sc.encode(" x"), sc.encode(" x")))
+        self.assertEqual((c2, k2, k3), ([0], sc.encode("ef"), sc.encode("gh")))  # no leading space on a sentence that starts a document
+        self.assertEqual((result["n"], result["acc"]), (2, 0.5))  # item 0: -1 beats -3; item 1: gold is the second, -2.5 < -2
 
     def test_cache_and_full_forward_agree_across_document_boundaries(self):
         torch.manual_seed(17)
@@ -280,3 +354,172 @@ class GPTTests(unittest.TestCase):
         opt2 = lit2.configure_optimizers()["optimizer"]
         opt2.load_state_dict(state)
         self.assertEqual(len(opt2.param_groups), len(opt.param_groups))
+
+class SynthTests(unittest.TestCase):
+    META = {"vocab_size": 4096, "special_tokens": {"<|endoftext|>": 256, "<|im_start|>": 257, "<|im_end|>": 258}}  # noqa: RUF012 - read only
+
+    class Bytes:
+        """One token per UTF-8 byte, so token counts are byte counts."""
+
+        def encode(self, text):
+            return list(text.encode("utf-8"))
+
+        def decode(self, ids):
+            return bytes(ids)
+
+    class Stub:
+        """A scorer that never loads a model: `score` is a function of the contexts and continuations."""
+
+        eot, bs, bf16, device, root = 256, 2048, False, torch.device("cpu"), None  # no corpus, so no tokenizer to check
+
+        def __init__(self, score=None, net=None):
+            self._score, self.net = score, net
+
+        def encode(self, text):
+            return list(text.encode("utf-8"))
+
+        def score(self, ctxs, conts, label):
+            return self._score(ctxs, conts)
+
+    @staticmethod
+    def prose(rng, docs=40, sentences=30):
+        """Sentences of 15 to 20 words that end in a noun, preceded by a varied adjective, so that few bigrams repeat."""
+        nouns = "river lamp garden engine letter harbour bridge kettle orchard meadow lantern cottage shutter".split()
+        adjectives = "quiet cold red narrow ancient gentle busy sleepy tall pale old damp bright".split()
+        verbs = "carried watched repaired crossed painted measured guarded".split()
+        places = ["the village", "the coast", "the market", "the old mill", "the north road"]
+        pick = lambda xs: xs[int(rng.integers(len(xs)))]
+        sentence = lambda: (f"The {pick(nouns)} {pick(verbs)} {pick(places)} beside the {pick(adjectives)} {pick(nouns)} "
+                            f"while the {pick(nouns)} {pick(verbs)} near the {pick(adjectives)} {pick(nouns)}.")
+        return [" ".join(sentence() for _ in range(sentences)) for _ in range(docs)]
+
+    def build(self, root: Path, n: int = 20):
+        tok = self.Bytes()
+        docs = self.prose(np.random.default_rng(0))
+        val_ids = np.array([t for d in docs for t in tok.encode(d) + [256]], dtype=np.int64)
+        tokenizer = root / "tokenizer.json"
+        tokenizer.write_text("{}")
+        return synth.build(docs=docs, val_ids=val_ids, train_ids=val_ids[: len(val_ids) // 2], tok=tok, meta=self.META, n=n, seed=0,
+                           block_size=2048, dataset="test", tokenizer=tokenizer)
+
+    def test_text_and_document_helpers_keep_prose_and_split_at_end_of_text(self):
+        self.assertTrue(synth.is_prose("The river carried the lamp near the garden."))
+        self.assertFalse(synth.is_prose("see https://example.com for more details now."))
+        self.assertFalse(synth.is_prose("Too short."))
+        self.assertFalse(synth.is_prose("lowercase starts this sentence and goes on for a while."))
+        self.assertEqual(synth.documents([72, 105, 256, 79, 75, 256], 256, self.Bytes()), ["Hi", "OK"])
+
+    def test_local_model_backs_off_and_counts_trigrams_exactly(self):
+        lm = synth.LocalLM([1, 2, 3, 1, 2, 4], vocab=5)
+        self.assertEqual(lm.prob(1, 2, 3), 0.5)
+        self.assertEqual(lm.prob(1, 2, 4), 0.5)
+        self.assertLess(lm.prob(4, 4, 4), 0.5)  # unseen: backed off to the unigram, below any seen trigram
+
+    def test_local_model_takes_numpy_token_ids_without_overflowing_its_keys(self):
+        ids = np.array([1, 2, 3, 1, 2, 4], dtype=np.uint16)  # the tokenizer's ids: fixed width, so a*V+b overflows unless converted
+        lm = synth.LocalLM(ids, vocab=4096)
+        self.assertEqual(lm.prob(np.uint16(1), np.uint16(2), np.uint16(3)), 0.5)
+        self.assertGreater(lm.prob(np.uint16(1), np.uint16(2), np.uint16(3)), lm.prob(np.uint16(3), np.uint16(3), np.uint16(3)))
+
+    def test_repetition_statistics_count_repeated_4grams_distinct_bigrams_and_loops(self):
+        rep4, distinct2 = synth.repetition_stats([1, 2, 3, 4, 1, 2, 3, 4])
+        self.assertAlmostEqual(rep4, 0.2)
+        self.assertAlmostEqual(distinct2, 4 / 7)
+        self.assertTrue(synth.looped(list(range(100)) + list(range(50, 82))))
+        self.assertFalse(synth.looped(list(range(200))))
+
+    def test_sets_are_built_with_their_measured_properties(self):
+        with tempfile.TemporaryDirectory() as d:
+            sets, manifest = self.build(Path(d), n=20)
+            self.assertEqual(set(sets), {"synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"})
+            self.assertTrue(sets["synth_kv"] and sets["synth_copy"] and sets["synth_fact"])
+            for it in sets["synth_kv"]:
+                nominal = int(it["meta"]["bucket"][1:])
+                self.assertTrue(nominal - 96 <= it["meta"]["distance_tokens"] <= nominal)
+                self.assertEqual(len({len(c) for c in it["candidates"]}), 1)  # candidates with equal token counts
+                self.assertIn(it["candidates"][it["gold"]], it["prompt"])  # the value is stated before the question
+            for it in sets["synth_copy"]:
+                L, k = it["meta"]["length"], it["meta"]["shown"]
+                seq = it["prompt_ids"][:L]
+                self.assertEqual(it["prompt_ids"][L:], seq[:k])  # the repeat shows the first k tokens again
+                self.assertEqual(it["candidate_ids"][it["gold"]][0], seq[k])  # and the next one is the answer
+                self.assertEqual(len({c[0] for c in it["candidate_ids"]}), 4)
+            for it in sets["synth_fact"]:
+                rel = it["meta"]["relation"]
+                self.assertIn(it["candidates"][it["gold"]], [a for _, a in synth.FACTS[rel][1]])
+                self.assertEqual(len({len(c) for c in it["candidates"]}), 1)
+            self.assertEqual(len(sets["synth_loop"]), synth.LOOP_PROMPTS)
+            self.assertEqual({len(it["prompt_ids"]) for it in sets["synth_loop"]}, {synth.LOOP_PROMPT_TOKENS})
+            self.assertEqual(manifest["sets"]["synth_fact"]["items"], len(sets["synth_fact"]))
+
+    def test_lambada_targets_recur_in_the_passage_and_their_distance_is_bucketed(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(synth, "LOCAL_MAX_P", 1.0):
+            sets, _ = self.build(Path(d), n=40)
+            self.assertTrue(sets["synth_lambada"])
+            for it in sets["synth_lambada"]:
+                target = it["candidates"][0].strip()
+                self.assertRegex(it["prompt"], rf"\b{target}\b")
+                self.assertEqual(synth.distance_bucket(it["meta"]["distance_words"]), it["meta"]["bucket"])
+                self.assertLessEqual(it["meta"]["prompt_tokens"], synth.MAX_PASSAGE_TOKENS + synth.MAX_PASSAGE_TOKENS // 10)
+
+    def test_sets_are_read_back_only_while_their_digests_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "synthetic"
+            sets, manifest = self.build(Path(d), n=20)
+            synth.write(root, sets, manifest)
+            items, digest = synth.read(root, "synth_kv", "hint")
+            self.assertEqual(len(items), len(sets["synth_kv"]))
+            self.assertEqual(len(digest), 64)
+            with (root / "synth_kv.jsonl").open("a") as f:
+                f.write("\n")
+            with self.assertRaises(SystemExit):
+                synth.read(root, "synth_kv", "hint")
+
+    def test_multiple_choice_scores_the_gold_candidate_of_every_item(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "synthetic"
+            sets, manifest = self.build(Path(d), n=20)
+            synth.write(root, sets, manifest)
+            tok = self.Bytes()
+            for name in ("synth_kv", "synth_copy"):
+                gold = {}
+                for it in sets[name]:
+                    prompt = it["prompt_ids"] if "prompt_ids" in it else tok.encode(it["prompt"])
+                    answer = it["candidate_ids"][it["gold"]] if "candidate_ids" in it else tok.encode(it["candidates"][it["gold"]])
+                    gold[(256, *prompt)] = tuple(answer)
+
+                def score(ctxs, conts, gold=gold):
+                    return np.array([-1.0 if tuple(c) == gold[tuple(x)] else -5.0 for x, c in zip(ctxs, conts)]), None
+
+                r = evals.task_synth_mc(self.Stub(score), name, EvalConfig(ckpts=(), synth=root))
+                self.assertEqual((r["n"], r["skipped"], r["acc"]), (len(sets[name]), 0, 1.0))
+                self.assertAlmostEqual(r["chance"], 1 / (3 if name == "synth_kv" else 4))
+
+    def test_repetition_gain_is_bits_per_token_saved_against_the_control(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "synthetic"
+            sets, manifest = self.build(Path(d), n=20)
+            synth.write(root, sets, manifest)
+
+            def score(ctxs, conts):  # the control context (every sixth) costs twice as much per token as a copy
+                return np.array([-len(c) * (2.0 if i % (synth.COPIES + 1) == 0 else 1.0) for i, c in enumerate(conts)]), None
+
+            r = evals.task_synth_repetition(self.Stub(score), EvalConfig(ckpts=(), synth=root))
+            self.assertAlmostEqual(r["gain_bits"], 1 / math.log(2))
+            self.assertAlmostEqual(r["base_bits"], 2 / math.log(2))
+            self.assertAlmostEqual(r["copy_bits"], 1 / math.log(2))
+            self.assertEqual(set(r["gain_by_copies"]), {str(k) for k in range(1, synth.COPIES + 1)})
+
+    def test_loop_metrics_see_a_cycle_in_greedy_continuations(self):
+        class Cycle:
+            def generate(self, idx, n, temperature):
+                return torch.cat([idx, torch.tensor([7, 8, 9, 10]).repeat(n // 4).expand(idx.shape[0], -1)], dim=1)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "synthetic"
+            sets, manifest = self.build(Path(d), n=20)
+            synth.write(root, sets, manifest)
+            r = evals.task_synth_loop(self.Stub(net=Cycle()), EvalConfig(ckpts=(), synth=root))
+            self.assertEqual((r["n"], r["looped"]), (synth.LOOP_PROMPTS, 1.0))
+            self.assertGreater(r["rep4"], 0.9)
+            self.assertLess(r["distinct2"], 0.1)

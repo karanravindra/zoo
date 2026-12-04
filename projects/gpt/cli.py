@@ -3,9 +3,11 @@
   uv run projects/gpt/cli.py prepare [--dataset fineweb-edu]   download, train the tokenizer, write token shards
   uv run projects/gpt/cli.py mix [flags]                       a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
   uv run projects/gpt/cli.py pretrain [flags]                  pretrain on the prepared corpus
-  uv run projects/gpt/cli.py sample <checkpoint> [flags]       continue a prompt
+  uv run projects/gpt/cli.py sample --ckpt <checkpoint> [flags]  continue a prompt
   uv run projects/gpt/cli.py prepare-evals [--dataset ...]     download the evaluation sets, save the validation documents' metadata
   uv run projects/gpt/cli.py eval <run dir or checkpoint>...   score checkpoints: loss sets, grammar, zero-shot multiple choice; writes eval.json
+  uv run projects/gpt/cli.py baseline --synth DIR [--model gpt2] [--limit N]  score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the text tasks, for comparison
+  uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from the validation split, print a few items of each
   uv run projects/gpt/cli.py fit-lr [--group ...]              scaling study: the best learning rate per width, and a rule
   uv run projects/gpt/cli.py fit-scaling [--group ...]         scaling study: IsoFLOP profiles and the L(N, D) law of a ladder sweep
   uv run projects/gpt/cli.py check-anneal [--group ...]        scaling study: constant LR with EMA against an annealed LR
@@ -25,7 +27,7 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import AnnealConfig, Config, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig
+from config import AnnealConfig, BaselineConfig, Config, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig, SynthConfig
 from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
 from prepare import mix_corpus, prepare_corpus
 from pretrain import LitGPT
@@ -152,6 +154,26 @@ def sample(cfg: SampleConfig) -> None:
         print(f"--- sample {i} ---\n{tok.decode(row).decode('utf-8', errors='replace')}\n")
 
 
+def synth(cfg: SynthConfig) -> None:
+    import synth as syn
+
+    root = corpus_dir(cfg.dataset)
+    tok = load_tokenizer(cfg.dataset)
+    val_meta, train_meta = load_meta(cfg.dataset, "validation"), load_meta(cfg.dataset, "train")
+    val = Shards(root / "validation", meta=val_meta)
+    train = Shards(root / "train", meta=train_meta)
+    val_ids = np.asarray(val[0 : len(val)], dtype=np.int64)
+    train_ids = np.asarray(train[0 : min(len(train), syn.LM_TOKENS)], dtype=np.int64)
+    docs = syn.documents(val_ids, val_meta["eot_id"], tok)
+    sets, manifest = syn.build(docs=docs, val_ids=val_ids, train_ids=train_ids, tok=tok, meta=val_meta, n=cfg.n, seed=cfg.seed,
+                               block_size=cfg.block_size, dataset=cfg.dataset, tokenizer=root / "tokenizer.json")
+    for name, items in sets.items():
+        syn.show(name, items, cfg.show)
+    out = cfg.out or corpus_root(cfg.dataset) / "synthetic"
+    syn.write(out, sets, manifest)
+    print(f"\nwrote {len(sets)} sets and manifest.json to {out}")
+
+
 Command = (
     Annotated[PrepareConfig, tyro.conf.subcommand("prepare")]
     | Annotated[MixConfig, tyro.conf.subcommand("mix")]
@@ -159,6 +181,8 @@ Command = (
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
     | Annotated[PrepareEvalsConfig, tyro.conf.subcommand("prepare-evals")]
     | Annotated[EvalConfig, tyro.conf.subcommand("eval")]
+    | Annotated[SynthConfig, tyro.conf.subcommand("synth")]
+    | Annotated[BaselineConfig, tyro.conf.subcommand("baseline")]
     | Annotated[LRFitConfig, tyro.conf.subcommand("fit-lr")]
     | Annotated[ScalingConfig, tyro.conf.subcommand("fit-scaling")]
     | Annotated[AnnealConfig, tyro.conf.subcommand("check-anneal")]
@@ -177,6 +201,12 @@ def main(cmd: Command) -> None:
             pretrain(cmd)
         case SampleConfig():
             sample(cmd)
+        case SynthConfig():
+            synth(cmd)
+        case BaselineConfig():
+            from baseline import run_baseline
+
+            run_baseline(cmd)
         case PrepareEvalsConfig():
             from evals import prepare_evals
 
