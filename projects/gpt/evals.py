@@ -335,6 +335,55 @@ def slice_report(nll: np.ndarray, hit: np.ndarray, tokens: np.ndarray, eot: int,
     return out
 
 
+class HFScorer(Scorer):
+    """The same `Scorer` interface over a Hugging Face causal LM, so every task runs unchanged on its tokenizer.
+
+    The loss sets and likelihood sets are in bits per byte (or accuracy), which do not depend on the tokenizer: a model with
+    a 50k-token vocabulary and ours with 4k are scored on the same bytes. The validation set is our corpus's validation
+    split decoded back to text (lossless: its bytes match the corpus metadata) and re-tokenized."""
+
+    def __init__(self, model_id: str, batch_tokens: int, block: int, dataset: str) -> None:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.model_id = model_id
+        self.device = get_device()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.float32).to(self.device).eval()
+        head = self.model.get_output_embeddings()
+        self.net = type("Head", (), {"classifier_weight": head.weight})()  # what `nll_hits` reads
+        self.bf16 = self.device.type == "cuda"  # bf16 autocast, as our own models are scored
+        self.eot = self.tokenizer.eos_token_id
+        self.bs = min(block, getattr(self.model.config, "max_position_embeddings", block))
+        self.batch_tokens = batch_tokens
+        self.rows = max(256, (1 << 26) // head.weight.shape[0])
+        edges = [0] + [e for e in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192) if e < self.bs] + [self.bs]
+        self.buckets = list(zip(edges[:-1], edges[1:]))
+        self.dataset = dataset
+        self.n_params = sum(p.numel() for p in self.model.parameters())
+
+    def encode(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text.replace(self.tokenizer.eos_token or "\0", ""), add_special_tokens=False)
+
+    def hidden(self, ids: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=self.bf16):
+            return self.model.base_model(input_ids=ids).last_hidden_state.float()
+
+
+def task_val_hf(sc: HFScorer, cfg: EvalConfig) -> dict:
+    """Our corpus's validation split as text (documents split at the end-of-text), scored by an HF model."""
+    root = corpus_dir(sc.dataset)
+    meta = load_meta(sc.dataset, "validation", root=root)
+    tokens = np.asarray(Shards(root / "validation", meta=meta)[0 : meta["length"]])
+    tok = load_tokenizer(sc.dataset, root=root)
+    ends = np.flatnonzero(tokens == meta["eot_id"])
+    docs = [tok.decode([int(t) for t in d[:-1]]).decode("utf-8") for d in np.split(tokens, ends + 1)[:-1]]
+    if sum(len(d.encode("utf-8")) for d in docs) != meta["num_bytes"]:
+        raise SystemExit("the decoded validation text does not have the corpus's byte count: its bits per byte would not be comparable")
+    stream, tpb, _ = text_stream(sc, docs, cfg.limit_tokens)
+    nll, hit = sc.stream(stream, "val")
+    return stream_report(sc, nll, hit, tpb)
+
+
 def task_val(sc: Scorer, cfg: EvalConfig) -> dict:
     dataset = sc.cfg.dataset
     meta = load_meta(dataset, "validation", root=sc.root)
@@ -512,7 +561,7 @@ def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
 def run_task(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
     match task:
         case "val":
-            return task_val(sc, cfg)
+            return task_val_hf(sc, cfg) if isinstance(sc, HFScorer) else task_val(sc, cfg)
         case "wikitext":
             return task_wikitext(sc, cfg)
         case "pg19":
@@ -580,9 +629,59 @@ def save_task(run_dir: Path, key: str, info: dict, task: str, result: dict, *, l
             write_json(run_dir / "eval.json", report)
 
 
+def log_hf_wandb(run_dir: Path, info: dict, results: dict) -> None:
+    """One W&B run per Hugging Face model, in the group "hf-reference", holding only the evaluation numbers (eval/<task>/<metric>,
+    the names of our own runs' evaluations) and a config naming the model: a reference line to chart our runs against.
+    A failure here loses nothing: the results are already saved."""
+    try:
+        import wandb
+
+        config = {k: info[k] for k in ("model", "revision", "n_params", "dataset") if k in info} | {"block": info["settings"]["block"]}
+        run = wandb.init(
+            project=PROJECT, group="hf-reference", name=info["model"], job_type="eval", config=config, dir=str(run_dir), settings=wandb.Settings(silent=True)
+        )
+        values = flatten("eval", results, {})
+        run.log(values)
+        run.finish()
+        print(f"  logged {len(values)} values to W&B run {run.id} (group hf-reference)")
+    except Exception as e:
+        print(f"  W&B logging failed ({type(e).__name__}: {e}); the numbers are saved locally")
+
+
+def run_hf(cfg: EvalConfig) -> None:
+    """Scores Hugging Face models (`--hf`) on the suite, as a reference for our own models: <runs>/gpt/hf/<model>/eval/."""
+    from huggingface_hub import model_info
+    from zoo.paths import runs_root
+
+    for model_id in cfg.hf:
+        sc = HFScorer(model_id, cfg.batch_tokens, cfg.hf_block, "fineweb-edu-4k")
+        revision = model_info(model_id).sha
+        settings = {"limit": cfg.limit, "limit_tokens": cfg.limit_tokens, "pg19_chars": cfg.pg19_chars, "batch_tokens": cfg.batch_tokens, "block": sc.bs}
+        key = hashlib.sha256(json.dumps([model_id, revision, settings], sort_keys=True).encode()).hexdigest()
+        run_dir = runs_root("gpt") / "hf" / model_id.replace("/", "__")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        info = {"model": model_id, "revision": revision, "settings": settings, "n_params": sc.n_params, "dataset": sc.dataset}
+        tasks = cfg.tasks or ALL_TASKS
+        print(f"{model_id}: {sc.n_params / 1e6:.1f}M parameters, window {sc.bs}, eos id {sc.eot}; tasks {', '.join(tasks)}")
+        latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
+        results = {}
+        for task in tasks:
+            result = run_task(sc, task, cfg)
+            save_task(run_dir, key, info, task, result, latest=latest)
+            results[task] = result
+            print(summary_line(task, result), flush=True)
+        print(f"  wrote {run_dir / 'eval' / (key + '.json')}")
+        if cfg.wandb and latest:
+            log_hf_wandb(run_dir, info, results)
+        del sc
+        torch.cuda.empty_cache()
+
+
 def run_eval(cfg: EvalConfig) -> None:
+    if cfg.hf:
+        return run_hf(cfg)
     if not cfg.ckpts:
-        raise SystemExit("give at least one run directory or checkpoint: `eval runs/gpt/<run id>`")
+        raise SystemExit("give at least one run directory or checkpoint: `eval runs/gpt/<run id>`, or Hugging Face models with --hf")
     device = get_device()
     latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
     for path in map(resolve_ckpt, cfg.ckpts):

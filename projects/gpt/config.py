@@ -179,7 +179,9 @@ class PrepareEvalsConfig:
 class EvalConfig:
     """Score checkpoints on the evaluation suite (`evals.py`): loss sets in bits per byte, and zero-shot multiple choice by log-likelihood. Saves each task by checkpoint and evaluation settings."""
 
-    ckpts: Positional[tuple[Path, ...]]  # checkpoints, or run directories (their checkpoints/last.ckpt)
+    ckpts: Positional[tuple[Path, ...]] = ()  # checkpoints, or run directories (their checkpoints/last.ckpt)
+    hf: tuple[str, ...] = ()  # Hugging Face causal LMs to score on the same suite, e.g. HuggingFaceTB/SmolLM2-135M openai-community/gpt2: the same texts in bits per byte, whatever the tokenizer; saved in <runs>/gpt/hf/<model>/ and, as a full evaluation, logged to W&B as one run per model in the group hf-reference
+    hf_block: int = 2048  # context window the --hf models are scored with (capped at the model's own)
     tasks: tuple[Task, ...] = ()  # () = every task, or val and blimp for a TinyStories model; val = the corpus's own validation split, sliced
     limit: int = 0  # > 0: only this many items per task (per paradigm for blimp), for a quick check
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
