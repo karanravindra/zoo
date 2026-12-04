@@ -227,6 +227,25 @@ class GPTTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cli.check_prefix(tmp / "longer", tmp / "old")
 
+    def test_cooldown_continues_a_constant_run_and_decays_linearly_to_the_floor(self):
+        cfg = Config(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8, eot_id=0, lr=0.01, warmup=10, cooldown=40, min_lr_ratio=0.1)
+        opt = torch.optim.SGD([torch.zeros(1, requires_grad=True)], lr=cfg.lr)
+        sched = pretrain.cooldown_scheduler(opt, cfg, total_steps=100)["scheduler"]
+        lrs = []
+        for _ in range(100):
+            lrs.append(opt.param_groups[0]["lr"])
+            opt.step()
+            sched.step()
+        const = torch.optim.SGD([torch.zeros(1, requires_grad=True)], lr=cfg.lr)
+        csched = pretrain.make_scheduler(const, Config(**{**cfg.__dict__, "cooldown": 0}), 100)["scheduler"]
+        for step in range(60):  # up to the decay's start (step 60) it is the constant run's schedule
+            self.assertAlmostEqual(lrs[step], const.param_groups[0]["lr"])
+            const.step()
+            csched.step()
+        self.assertAlmostEqual(lrs[60], 0.01)
+        self.assertAlmostEqual(lrs[99], 0.001)  # the floor, at the last update
+        self.assertTrue(all(a > b for a, b in zip(lrs[60:], lrs[61:])))
+
     def test_muon_splits_the_parameters_and_resumes(self):
         cfg = Config(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8, eot_id=0, optimizer="muon", lr=0.002, muon_lr=0.004, input_proj=True)
         lit = pretrain.LitGPT(cfg.__dict__ | {})

@@ -72,6 +72,7 @@ class Config(RunConfig):
     # resuming
     resume: str = ""  # continue from this checkpoint: its weights, EMA, optimizer and step, on windows the run has not seen (the data order is a fixed permutation of the corpus, seeded by --seed). max_flops / max_steps are then the run's TOTAL, so raise them; model and optimizer flags must match the checkpoint (a mismatch is an error naming them); a constant LR only
     allow_repeat_data: bool = False  # resume from a checkpoint that does not record its data order (made before this flag existed): its seen windows are unknown, so about steps*global_batch/corpus of the new ones repeat it
+    cooldown: int = 0  # > 0: the run's last this-many steps decay the LR linearly from the peak to min_lr_ratio x peak (constant before that; --lr-schedule stays constant). With --resume it branches a decayed copy off a constant-LR run: set max_flops so that max_steps - cooldown is the checkpoint's step. Such a run cannot be extended
     # runtime
     loss: Literal["auto", "cce", "torch_compile", "torch"] = "auto"  # auto = Apple's cut cross-entropy on CUDA with bf16, else its torch.compile version; torch = plain F.cross_entropy
     devices: int = 1  # GPUs; more than one trains with DDP (supported, not yet exercised)

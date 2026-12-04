@@ -139,7 +139,24 @@ class LitGPT(L.LightningModule):
             matrices = torch.optim.Muon(muon, lr=cfg.muon_lr or cfg.peak_lr, weight_decay=cfg.weight_decay, momentum=cfg.muon_momentum, adjust_lr_fn="match_rms_adamw")
             opt = JointOptimizer([matrices, adamw])
             print(f"Muon: {sum(p.numel() for p in muon) / 1e6:.2f}M parameters in {len(muon)} matrices; AdamW: {sum(p.numel() for p in rest) / 1e6:.2f}M")
-        return {"optimizer": opt, "lr_scheduler": make_scheduler(opt, cfg, int(self.trainer.estimated_stepping_batches))}
+        total = int(self.trainer.estimated_stepping_batches)
+        return {"optimizer": opt, "lr_scheduler": cooldown_scheduler(opt, cfg, total) if cfg.cooldown else make_scheduler(opt, cfg, total)}
+
+
+def cooldown_scheduler(optimizer: torch.optim.Optimizer, cfg: Config, total_steps: int) -> dict:
+    """Warmup, the peak LR, then a linear decay to `min_lr_ratio` x peak over the last `cfg.cooldown` steps (a warmup-stable-decay schedule).
+    The decay's start is counted back from the end, so a run resumed from a constant-LR checkpoint at that step takes up exactly where the constant run left off."""
+    start, floor = total_steps - cfg.cooldown, cfg.min_lr_ratio
+
+    def scale(step: int) -> float:
+        if step < cfg.warmup:
+            return (step + 1) / cfg.warmup
+        if step < start:
+            return 1.0
+        t = min(1.0, (step - start) / max(1, cfg.cooldown - 1))  # the last update (step total - 1) uses the floor
+        return floor + (1 - floor) * (1 - t)
+
+    return {"scheduler": torch.optim.lr_scheduler.LambdaLR(optimizer, scale), "interval": "step"}
 
 
 class JointOptimizer(torch.optim.Optimizer):

@@ -108,6 +108,14 @@ def pretrain(cfg: Config) -> None:
         if cfg.max_steps <= done:
             raise SystemExit(f"--resume: the checkpoint is at step {done:,} and the budget is {cfg.max_steps:,} steps in total: raise --max-flops (it is the run's total, not the extra)")
         print(f"Resuming {cfg.resume} at step {done:,} ({ckpt['tokens_seen']:,} tokens): {cfg.max_steps - done:,} more steps on {(train_meta['length'] - 1) // cfg.block_size - len(seen):,} unseen windows")
+    if cfg.cooldown:
+        start = cfg.max_steps - cfg.cooldown
+        if cfg.lr_schedule != "constant" or start < cfg.warmup:
+            raise SystemExit(f"--cooldown needs --lr-schedule constant and at most max_steps - warmup = {cfg.max_steps - cfg.warmup:,} steps (it is {cfg.cooldown:,})")
+        if ckpt is not None and start != ckpt["global_step"]:
+            raise SystemExit(f"--cooldown: the decay starts at step {start:,} (max_steps {cfg.max_steps:,} - cooldown {cfg.cooldown:,}) but the checkpoint is at step {ckpt['global_step']:,}: "
+                             "a gap would run on at the peak LR, an overlap would jump the LR down at the resume. Set --max-flops so that the two match")
+        print(f"LR: the peak until step {start:,}, then a linear decay to {cfg.min_lr_ratio:g} x peak over the last {cfg.cooldown:,} steps")
     tokens = cfg.max_steps * cfg.global_batch
     print(f"{cfg.dataset}: {train_meta['length']:,} train tokens; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
