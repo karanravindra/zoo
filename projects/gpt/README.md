@@ -14,6 +14,7 @@ starting from the previous stage's checkpoint.
 
 ```
 uv run projects/gpt/cli.py prepare                       # download, train the tokenizer, write token shards
+uv run projects/gpt/cli.py mix                           # a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
 uv run projects/gpt/cli.py pretrain                      # pretrain; --max-steps, --dim, --n-layers, --block-size, ...
 uv run projects/gpt/cli.py sample <checkpoint> --prompt "Once upon a time"
 uv run projects/gpt/cli.py prepare-evals                 # download the evaluation sets (once)
@@ -60,7 +61,11 @@ Files:
   tied + input projection; group `embeddings`) and `ctx_compute.sh` (block size 512 to 4096 against FLOPs budget 3e15 to 3e17, each budget resuming the
   last; group `ctx-sweep`) and `muon_vs_adamw.sh` (`grid`: AdamW and Muon learning-rate grids at 6e15 FLOPs; `extend`: the best two of each to 1.2e16 and
   2.4e16; group `muon-vs-adamw`). `--optimizer muon` trains the 2D matrices inside the blocks with Muon at `--muon-lr` (AdamW units, torch's `match_rms_adamw`;
-  0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`. `DRY=1` prints the commands. The TinyStories sweeps of the scaling study below (`scaling_*.yaml`, `scaling_*.sh`) are no
+  0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`. `muon_lr_width.sh` (group `muon-lr-width`) repeats the Muon LR grid at a larger model (8 x 384) at 3.8e16 FLOPs, extends the best to 7.6e16 and 1.53e17, and checks the batch size (16k, 64k, 128k tokens) at 6 x 256. `shape_ladder.sh` (group `shape-ladder`) runs depth x width (3, 6, 12 layers against 256, 384, 512 wide) with an LR grid per shape, two global layers and a 64k batch;
+  `ffn_ratio.sh` (group `ffn-ratio`) the SwiGLU hidden size (`--ff-mult` 2, 4, 6) at 8 x 384 and 6 x 512; `large_shapes.sh` (group `large-shapes`) the 60M to 124M shapes (12 x 640, 18 x 512,
+  8 x 768, 24 x 448, 12 x 768, 30 x 576, 17 x 768, 14 x 832) at 10 tokens per parameter on the 3B-token build, an LR bracket at 12 x 640, and the follow-ups (`followup`). Its `final` stage continues
+  14 x 832 to 40 tokens per parameter on the 13.3B-token build and scores it, and `decay` branches a copy off that run's last checkpoint with the LR falling to zero over 10% more steps (group `final`; `FINAL_*` pick another shape).
+  `DRY=1` prints the commands. The TinyStories sweeps of the scaling study below (`scaling_*.yaml`, `scaling_*.sh`) are no
   longer in the tree, as their runs are not in W&B: they are in git history, e.g. `git show f1e8724:projects/gpt/sweeps/scaling_lr.yaml`, and the
   sections below name them as they were.
 
@@ -93,6 +98,14 @@ Notes:
 validation documents' URL and edu score to the active build's `validation/docs.json`. For cache-only scoring, set
 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Use `--no-wandb` to skip publishing results.
 
+- `--quick` is a fast check: 500 items per task, 2M tokens of each loss set, and val, wikitext, blimp, hellaswag, piqa and sciq (each only where the flag is not given). It is saved apart from a full
+  evaluation and never logged to W&B; its error bars are about twice as wide.
+- `--compile` compiles the network for the scoring and pads every pass to one of a few widths (128, 256, 512, 1024, `block_size`) so that it compiles a handful of times; results match the eager ones to float rounding
+  (a test checks the padding). Eager attention runs FlexAttention unfused, so this is meant to be faster; it has not been timed yet, so it is off by default.
+- `--hf <model id>...` scores Hugging Face causal LMs (e.g. `HuggingFaceTB/SmolLM2-135M openai-community/gpt2`) on the same texts. The loss sets are in bits per byte, which does not depend on the tokenizer, and our
+  validation shards are decoded back to text (lossless: the bytes match the corpus metadata) and re-tokenized. Results go to `<runs>/gpt/hf/<model>/eval/` and, as a full evaluation, to W&B as one run per model in the
+  group `hf-reference` (eval values only).
+
 Each completed task is saved to `<run dir>/eval/<key>.json`, keyed by the checkpoint SHA-256 and evaluation settings.
 Calls with matching keys can fill in tasks over time. Full evaluations also update `<run dir>/eval.json` with the latest
 full report. Quick checks using `--limit` or `--limit-tokens` have their own reports. W&B metrics use
@@ -121,6 +134,9 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
   `docs.json` lines up with the shard stream document by document (tokens and bytes per document correlate 0.994; shifted by one document, 0.0). Each task's result is written to `eval.json` as it finishes.
 
 ### Resuming a run
+
+`--cooldown N` makes the last N steps of a run decay the LR linearly from the peak to `--min-lr-ratio` x peak (constant before: `--lr-schedule` stays `constant`). With `--resume` it branches a decayed copy
+off a constant-LR run: set `--max-flops` so that max steps minus N is the checkpoint's step (`sweeps/large_shapes.sh decay` does the arithmetic). The run it came from is untouched, and the copy cannot be extended.
 
 `pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint.
 
@@ -392,3 +408,24 @@ The corpus is built (`prepare --dataset fineweb-edu`, about an hour): 9.98B trai
 tokens per byte against TinyStories' 0.254, a mean document of about 1,030 tokens) and 10.4M validation tokens (10,000 documents), 18 GB on disk, so any run of the
 ladder is a fraction of one pass. It lives in `<DATA_ROOT>/gpt/fineweb-edu/`. `prepare` writes about 45 GB of temporary text shards while it runs (deleted at the end) and about 20 GB of
 token shards, so it needs the big disk: `data/` and `runs/` are symlinks to `/mnt/ai/zoo/data` and `/mnt/ai/zoo/runs` (see `CLAUDE.md`), which is where the corpus and the runs live.
+
+### Muon runs on `fineweb-edu-4k` (block 2048, input projection, document mask, window 512, constant LR + EMA 0.999)
+
+The 4,096-token corpus (`prepare --dataset fineweb-edu-4k`; the 13.3B-token build `.builds/tmp7jiof76x` starts with the 3B-token one the early sweeps used, so `--resume` can move onto it). What the sweeps above found, at equal FLOPs:
+- **Shape.** The best aspect (width / depth) is 45 to 100 at 12M, 60M and 120M parameters; the thinnest and deepest shapes lose by 0.005 to 0.010, and SmolLM-135M's shape (30 x 576) trails the mid-aspect ones by 0.008 to 0.022.
+  14 x 832 (121M) is 0.002 better than 17 x 768 (124M) at every budget from 1e17 to 1e18 FLOPs, with the same slope, and 9% faster per step.
+- **Size.** The compute-optimal size grows slowly with the budget: 60M beats 89M at 1e17, they tie at 2.5e17, and 124M beats 89M at 1e18 (by about 0.004).
+- **MLP.** A SwiGLU hidden size of about 4 x the width helps by 0.004 to 0.007 at 8 x 384 and 6 x 512.
+- **LR.** The best Muon LR at 12 x 640 is 0.7e-3, and for other shapes 0.7e-3 x (640 / width)^1.5 x 0.85^log2(layers / 12); a check at 24 x 448 found it near the best.
+
+The base model is 14 x 832 (Muon 0.46e-3), trained from its 10 tokens per parameter run to 40 (4.84B tokens, `final`), and a decayed copy of it with 0.5B more tokens (`decay`). Bits per byte for the loss sets (lower is better), accuracy for the rest:
+
+| | val | wikitext | pg19 | blimp | arc_easy | arc_challenge | mmlu | hellaswag | piqa | sciq | lambada |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 14 x 832, decayed, 5.32B tokens | 0.960 | 1.051 | 1.340 | 0.799 | 0.456 | 0.249 | 0.272 | 0.338 | 0.615 | 0.809 | 0.313 |
+| 14 x 832, constant LR, 4.84B tokens | 0.987 | 1.079 | 1.370 | 0.796 | 0.436 | 0.233 | 0.255 | 0.320 | 0.615 | 0.794 | 0.296 |
+| GPT-2 (124M) | 1.027 | 1.026 | 1.435 | 0.825 | 0.405 | 0.221 | 0.256 | 0.314 | 0.632 | 0.775 | 0.336 |
+| SmolLM-135M | 0.871 | 0.933 | 1.194 | 0.799 | 0.556 | 0.287 | 0.286 | 0.432 | 0.684 | 0.855 | 0.385 |
+| SmolLM2-135M | 0.870 | 0.894 | 1.093 | 0.805 | 0.584 | 0.291 | 0.296 | 0.437 | 0.680 | 0.849 | 0.436 |
+
+(ARC, MMLU and HellaSwag are `acc_norm`; PIQA, SciQ, LAMBADA and BLiMP are `acc`.)
