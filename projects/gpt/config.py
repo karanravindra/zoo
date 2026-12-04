@@ -288,3 +288,4 @@ class SampleConfig:
     top_k: int | None = 40
     num_samples: int = 1  # generated as one batch
     seed: int = 0
+    repetition_penalty: float = 1.0  # > 1 discourages tokens already in the text (prompt included); 1 = off

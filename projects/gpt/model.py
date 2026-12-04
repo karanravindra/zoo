@@ -203,8 +203,12 @@ class Llama(nn.Module):
         top_k: int | None = None,
         eos_id: int | None = None,
         generator: torch.Generator | None = None,
+        repetition_penalty: float = 1.0,
     ) -> torch.Tensor:
         """Append up to `max_new_tokens` sampled tokens to idx (B, T); temperature 0 is greedy.
+
+        `repetition_penalty` > 1 discourages every token already in idx (prompt and generated): its logit is divided by
+        the penalty when positive and multiplied by it when negative (Keskar et al., CTRL). 1 = off.
 
         Stops once every row has produced `eos_id`; a finished row is padded with it. Each step runs the one new token
         against the KV cache, through the eager `forward` (a compiled module would recompile at every length). Once the
@@ -222,6 +226,9 @@ class Llama(nn.Module):
             else:
                 h = self.forward(idx if step == 0 else idx[:, -1:], cache)
             logits = self.logits(h[:, -1]).float()  # (B, vocab), last position only
+            if repetition_penalty != 1.0:
+                seen = logits.gather(1, idx)
+                logits.scatter_(1, idx, torch.where(seen > 0, seen / repetition_penalty, seen * repetition_penalty))
             if temperature == 0:
                 nxt = logits.argmax(-1, keepdim=True)
             else:

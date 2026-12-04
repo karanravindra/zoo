@@ -144,7 +144,7 @@ def sample(cfg: SampleConfig) -> None:
     prompt = torch.tensor([ids] * cfg.num_samples, device=device)
     g = torch.Generator(device=device).manual_seed(cfg.seed)
     with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-        out = module.net.generate(prompt, cfg.max_tokens, cfg.temperature, cfg.top_k, eos_id=model_cfg.eot_id, generator=g)
+        out = module.net.generate(prompt, cfg.max_tokens, cfg.temperature, cfg.top_k, eos_id=model_cfg.eot_id, generator=g, repetition_penalty=cfg.repetition_penalty)
     for i, row in enumerate(out.tolist()):
         n = len(ids)
         if model_cfg.eot_id in row[n:]:  # drop everything from the first generated end-of-text on
