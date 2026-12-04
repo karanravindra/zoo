@@ -1,6 +1,7 @@
 """GPT: a Llama-style language model, pretrained on a token corpus.
 
   uv run projects/gpt/cli.py prepare [--dataset fineweb-edu]   download, train the tokenizer, write token shards
+  uv run projects/gpt/cli.py mix [flags]                       a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
   uv run projects/gpt/cli.py pretrain [flags]                  pretrain on the prepared corpus
   uv run projects/gpt/cli.py sample <checkpoint> [flags]       continue a prompt
   uv run projects/gpt/cli.py prepare-evals [--dataset ...]     download the evaluation sets, save the validation documents' metadata
@@ -24,9 +25,9 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import AnnealConfig, Config, EvalConfig, LRFitConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig
+from config import AnnealConfig, Config, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig
 from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
-from prepare import prepare_corpus
+from prepare import mix_corpus, prepare_corpus
 from pretrain import LitGPT
 from torchinfo import summary
 
@@ -153,6 +154,7 @@ def sample(cfg: SampleConfig) -> None:
 
 Command = (
     Annotated[PrepareConfig, tyro.conf.subcommand("prepare")]
+    | Annotated[MixConfig, tyro.conf.subcommand("mix")]
     | Annotated[Config, tyro.conf.subcommand("pretrain")]
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
     | Annotated[PrepareEvalsConfig, tyro.conf.subcommand("prepare-evals")]
@@ -169,6 +171,8 @@ def main(cmd: Command) -> None:
     match cmd:
         case PrepareConfig():
             prepare_corpus(cmd)
+        case MixConfig():
+            mix_corpus(cmd)
         case Config():
             pretrain(cmd)
         case SampleConfig():

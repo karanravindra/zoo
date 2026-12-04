@@ -17,6 +17,7 @@ charged to the text, as if the boundaries had to be encoded.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -26,12 +27,12 @@ from pathlib import Path
 import awkward as ak
 import gigatoken as gt
 import numpy as np
-from config import PrepareConfig
+from config import MixConfig, PrepareConfig
 from data import EOT, SPECIALS, corpus_dir, corpus_root
 from datasets import load_dataset
 
 from zoo.artifacts import publish_build, staged_build
-from zoo.data.text import write_token_corpus
+from zoo.data.text import Shards, write_token_corpus
 
 
 @dataclass(frozen=True)
@@ -237,3 +238,113 @@ def prepare_corpus(cfg: PrepareConfig) -> None:
             shard_tokens=cfg.shard_tokens,
         )
         publish_build(root, stage)
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def ngram_hashes(ws: list[str], n: int) -> np.ndarray:
+    """A 64-bit hash of every run of `n` consecutive words (a rolling polynomial over the words' hashes; within one process only)."""
+    if len(ws) < n:
+        return np.empty(0, np.uint64)
+    h = np.fromiter(map(hash, ws), np.int64, len(ws)).astype(np.uint64)
+    out = np.zeros(len(ws) - n + 1, np.uint64)
+    with np.errstate(over="ignore"):
+        for k in range(n):
+            out = out * np.uint64(1099511628211) + h[k : len(ws) - n + 1 + k]
+    return out
+
+
+class Decontaminator:
+    """Finds Wikipedia articles that are, or copy, the WikiText-103 validation or test articles (what the `wikitext` eval scores)."""
+
+    def __init__(self, ngram: int, max_overlap: int) -> None:
+        self.n, self.max_overlap = ngram, max_overlap
+        lines: list[str] = []
+        for split in ("validation", "test"):
+            lines += load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split=split)["text"]
+        self.titles = {m.group(1).strip().lower() for line in lines if (m := re.fullmatch(r"\s*= ([^=].*?) =\s*", line))}
+        self.ref = np.unique(ngram_hashes(words("\n".join(lines)), ngram))
+        print(f"decontamination: {len(self.titles)} article titles and {len(self.ref):,} {ngram}-grams of WikiText-103's validation and test text")
+        self.dropped_title = self.dropped_overlap = 0
+
+    def keep(self, title: str, text: str) -> bool:
+        if title.strip().lower() in self.titles:
+            self.dropped_title += 1
+            return False
+        if int(np.isin(ngram_hashes(words(text), self.n), self.ref).sum()) >= self.max_overlap:
+            self.dropped_overlap += 1
+            return False
+        return True
+
+
+def wiki_documents(cfg: MixConfig, drop: Decontaminator) -> Iterator[str]:
+    """Articles in a seeded random order, as "title, blank line, text"."""
+    ds = load_dataset(cfg.wiki, cfg.wiki_config, split="train").shuffle(seed=cfg.seed)
+    for batch in ds.iter(batch_size=10_000):
+        for title, text in zip(batch["title"], batch["text"]):
+            if len(text) >= cfg.min_chars and drop.keep(title, text):
+                yield f"{title}\n\n{text}"
+
+
+def mix_corpus(cfg: MixConfig) -> None:
+    base_root = corpus_root(cfg.base)
+    base = base_root / cfg.base_build if cfg.base_build else corpus_dir(cfg.base)
+    base_train, base_val = Shards(base / "train"), Shards(base / "validation")
+    meta = base_train.meta
+    eot_id = meta["eot_id"]
+    special_ids = meta.get("special_tokens", {})
+    tokenizer = base / "tokenizer.json"
+    tok = gt.Tokenizer(tokenizer)
+    root = corpus_root(cfg.dataset)
+
+    # where the base's share ends: the end of the document that contains token `base_tokens`
+    if cfg.base_tokens > len(base_train):
+        raise SystemExit(f"--base-tokens {cfg.base_tokens:,} is more than the base's {len(base_train):,} training tokens")
+    tail = np.asarray(base_train[cfg.base_tokens : cfg.base_tokens + (1 << 20)])
+    base_end = cfg.base_tokens + int(np.nonzero(tail == eot_id)[0][0]) + 1
+    base_bytes = int(meta["num_bytes"] * base_end / meta["length"])  # the share of the base's text, by tokens
+    print(f"base {base}: {base_end:,} of its {len(base_train):,} training tokens")
+
+    with staged_build(root) as stage:
+        drop = Decontaminator(cfg.ngram, cfg.max_overlap)
+        texts = TextShards(stage / "tmp_shards", cfg.shard_mb << 20)
+        docs = wiki_documents(cfg, drop)
+        sample = TextShards(stage / "tmp_sample", cfg.shard_mb << 20)
+        sample.add(islice(docs, 2000))  # the tokenizer's rate on Wikipedia, to know how much text makes wiki_tokens
+        rate = sum(len(c) for c in token_chunks(tok, sample.paths, eot_id)) / sample.bytes
+        budget = int(1.02 * cfg.wiki_tokens / rate)
+        print(f"Wikipedia: {rate:.3f} tokens/byte on {sample.docs:,} articles: reading {budget:,} bytes of text")
+        texts.paths, texts.docs, texts.bytes = list(sample.paths), sample.docs, sample.bytes
+        texts.add(takewhile(lambda _: texts.bytes < budget, docs))
+        print(f"{texts.docs:,} articles, {texts.bytes:,} bytes; dropped {drop.dropped_title:,} by title and {drop.dropped_overlap:,} by overlap with WikiText-103's validation and test")
+
+        def train_stream() -> Iterator[np.ndarray]:
+            for a in range(0, base_end, 1 << 26):
+                yield np.asarray(base_train[a : min(a + (1 << 26), base_end)])
+            left = cfg.wiki_tokens
+            for chunk in token_chunks(tok, texts.paths, eot_id):
+                if len(chunk) >= left:  # cut after the article that reaches the budget
+                    ends = np.nonzero(chunk == eot_id)[0]
+                    yield chunk[: ends[np.searchsorted(ends, left - 1)] + 1]
+                    return
+                yield chunk
+                left -= len(chunk)
+            print(f"WARNING: Wikipedia text ran out {left:,} tokens short of --wiki-tokens")
+
+        shutil.copyfile(tokenizer, stage / "tokenizer.json")
+        extra = lambda: {"num_docs": meta["num_docs"] * base_end // meta["length"] + texts.docs, "num_bytes": base_bytes + texts.bytes, "eot_id": eot_id, "special_tokens": special_ids, "tokens_include_eot": True,
+                         "mix": {"base": str(base.relative_to(base_root)), "base_tokens": base_end, "wiki": f"{cfg.wiki}/{cfg.wiki_config}", "wiki_docs": texts.docs, "seed": cfg.seed, "ngram": cfg.ngram, "max_overlap": cfg.max_overlap}}  # fmt: skip
+        write_token_corpus(train_stream(), stage, "train", meta["vocab_size"], shard_tokens=cfg.shard_tokens, extra_meta=extra)
+        vmeta = base_val.meta
+        write_token_corpus(
+            (np.asarray(base_val[a : a + (1 << 26)]) for a in range(0, len(base_val), 1 << 26)), stage, "validation", meta["vocab_size"], shard_tokens=cfg.shard_tokens,
+            extra_meta={k: vmeta[k] for k in ("num_docs", "num_bytes", "eot_id", "special_tokens", "tokens_include_eot") if k in vmeta},
+        )  # fmt: skip
+        shutil.rmtree(stage / "tmp_shards", ignore_errors=True)
+        shutil.rmtree(stage / "tmp_sample", ignore_errors=True)
+        out = json.loads((stage / "train" / "meta.json").read_text())
+        print(f"train: {out['length']:,} tokens ({base_end:,} {cfg.base}, {out['length'] - base_end:,} Wikipedia = {100 * (out['length'] - base_end) / out['length']:.1f}%) in {len(out['shards'])} shards")
+        publish_build(root, stage)
+        print(f"Wrote {stage}: use --dataset {cfg.dataset} --corpus-build {stage.relative_to(root.resolve())}")

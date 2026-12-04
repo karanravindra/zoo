@@ -69,6 +69,18 @@ class GPTTests(unittest.TestCase):
         np.testing.assert_allclose(nll2, nll, atol=1e-4)
         np.testing.assert_array_equal(hit2, hit)
 
+    def test_ngram_overlap_finds_copied_text_whatever_its_formatting(self):
+        import prepare
+
+        ref = "The Valkyria Chronicles III game was released in Japan in 2011 , and sold 1 @,@ 000 copies in the first week after launch ."
+        copy = "Released in Japan in 2011, the game sold 1,000 copies. Note: the Valkyria Chronicles III game was released in Japan in 2011 , and sold 1,000 copies in the first week after launch!"
+        other = "A completely different paragraph about rivers, mountains and the weather in the northern part of the country, written without any shared run of words."
+        refs = np.unique(prepare.ngram_hashes(prepare.words(ref), 13))
+        self.assertGreater(len(refs), 0)
+        self.assertGreaterEqual(int(np.isin(prepare.ngram_hashes(prepare.words(copy), 13), refs).sum()), 3)
+        self.assertEqual(int(np.isin(prepare.ngram_hashes(prepare.words(other), 13), refs).sum()), 0)
+        self.assertEqual(len(prepare.ngram_hashes(["a", "b"], 13)), 0)  # shorter than one n-gram
+
     def test_eval_keeps_completed_tasks_and_separates_models_and_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -171,6 +171,25 @@ class PrepareConfig:
 
 
 @dataclass
+class MixConfig:
+    """Write a corpus that is a prepared one plus English Wikipedia: the base's tokenizer, validation split and first `base_tokens` training tokens, then `wiki_tokens` of Wikipedia (a random sample of its articles, those of WikiText-103's validation and test sets left out). The training windows are drawn in a random order over the whole corpus, so each batch is about wiki_tokens / (base_tokens + wiki_tokens) Wikipedia."""
+
+    dataset: str = "fineweb-edu-wiki-4k"  # name of the new corpus (a folder under <data>/gpt/)
+    base: str = "fineweb-edu-4k"  # the prepared corpus to start from
+    base_build: str = ""  # its build to read, e.g. .builds/tmp7jiof76x ("" = the current one)
+    base_tokens: int = 4_320_000_000  # training tokens taken from the base (cut after a document)
+    wiki_tokens: int = 1_080_000_000  # Wikipedia tokens appended (cut after an article)
+    wiki: str = "wikimedia/wikipedia"  # Hub dataset of the articles
+    wiki_config: str = "20231101.en"
+    min_chars: int = 1000  # articles shorter than this (stubs, disambiguation pages) are skipped
+    ngram: int = 13  # an article is dropped for sharing this many consecutive words with WikiText-103's validation or test text, or for having the title of one of its articles
+    max_overlap: int = 3  # ... when it shares at least this many such n-grams
+    seed: int = 0  # the sample of articles
+    shard_mb: int = 256  # megabytes of text per temporary text shard
+    shard_tokens: int = 1 << 28  # tokens per token shard on disk
+
+
+@dataclass
 class PrepareEvalsConfig:
     """Download the evaluation sets (the ones already in the HF cache are skipped) and save the validation documents' metadata, so `eval` runs from local files."""
 
