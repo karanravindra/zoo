@@ -9,11 +9,6 @@
   uv run projects/gpt/cli.py eval <run dir or checkpoint>...   score checkpoints: loss sets, grammar, zero-shot multiple choice; writes eval.json
   uv run projects/gpt/cli.py baseline --synth DIR [--model gpt2] [--limit N]  score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the text tasks, for comparison
   uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from the validation split, print a few items of each
-  uv run projects/gpt/cli.py fit-lr [--group ...]              scaling study: the best learning rate per width, and a rule
-  uv run projects/gpt/cli.py fit-scaling [--group ...]         scaling study: IsoFLOP profiles and the L(N, D) law of a ladder sweep
-  uv run projects/gpt/cli.py check-anneal [--group ...]        scaling study: constant LR with EMA against an annealed LR
-  uv run projects/gpt/cli.py fit-shape [--group ...]           scaling study: depth x width, MLP size, head size and context length at equal compute
-  uv run projects/gpt/cli.py fit-optim [--group ...]           scaling study: weight decay, AdamW beta2, warmup and batch size at equal compute
 
 `<command> --help` lists a command's flags. Later stages (sft, dpo, grpo) will be one command each, taking the
 previous stage's checkpoint (`--base-ckpt`, `--sft-ckpt`). A run is a W&B run in the `gpt` project (group `pretrain`),
@@ -28,7 +23,7 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import AnnealConfig, BaselineConfig, Config, DescribeConfig, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig, SynthConfig
+from config import BaselineConfig, Config, DescribeConfig, EvalConfig, MixConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, SynthConfig
 from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
 from model import Llama
 from prepare import mix_corpus, prepare_corpus
@@ -210,11 +205,6 @@ Command = (
     | Annotated[EvalConfig, tyro.conf.subcommand("eval")]
     | Annotated[SynthConfig, tyro.conf.subcommand("synth")]
     | Annotated[BaselineConfig, tyro.conf.subcommand("baseline")]
-    | Annotated[LRFitConfig, tyro.conf.subcommand("fit-lr")]
-    | Annotated[ScalingConfig, tyro.conf.subcommand("fit-scaling")]
-    | Annotated[AnnealConfig, tyro.conf.subcommand("check-anneal")]
-    | Annotated[ShapeConfig, tyro.conf.subcommand("fit-shape")]
-    | Annotated[OptimConfig, tyro.conf.subcommand("fit-optim")]
 )
 
 
@@ -244,26 +234,6 @@ def main(cmd: Command) -> None:
             from evals import run_eval
 
             run_eval(cmd)
-        case LRFitConfig():
-            from scaling import run_fit_lr  # numpy and matplotlib only: nothing to load for the other commands
-
-            run_fit_lr(cmd)
-        case ScalingConfig():
-            from scaling import run_fit_scaling
-
-            run_fit_scaling(cmd)
-        case AnnealConfig():
-            from scaling import run_check_anneal
-
-            run_check_anneal(cmd)
-        case ShapeConfig():
-            from scaling import run_fit_shape
-
-            run_fit_shape(cmd)
-        case OptimConfig():
-            from scaling import run_fit_optim
-
-            run_fit_optim(cmd)
 
 
 if __name__ == "__main__":

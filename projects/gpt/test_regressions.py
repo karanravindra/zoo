@@ -19,7 +19,6 @@ import synth
 from evals import Scorer, cbt_clean, cbt_items, copa_items, eval_identity, lama_items, run_eval, save_task, story_cloze_items, task_mc, winogrande_items
 from model import Llama, MoE
 from prepare import prepare_corpus
-from scaling import Run, tuned_runs
 
 from zoo.data.text import write_token_corpus
 
@@ -289,15 +288,6 @@ class GPTTests(unittest.TestCase):
         model = Llama(proj)
         self.assertEqual(sum(p.numel() for p in model.parameters()), proj.n_params)
         self.assertIs(model.classifier_weight, model.tok_emb.weight)
-
-    def test_tuning_for_token_holdout_ignores_future_losses(self):
-        steps = np.array([1, 2, 3, 4])
-        base = Run("early", Config(lr=0.001), steps, steps * 100, steps * 200, np.array([1.6, 1.4, 1.2, 1.1]))
-        other = Run("late", Config(lr=0.002), steps, steps * 100, steps * 200, np.array([1.7, 1.5, 1.0, 0.9]))
-        self.assertEqual(tuned_runs([base, other])[0].id, "late")
-        self.assertEqual(tuned_runs([base, other], cutoff=200)[0].id, "early")
-        other.loss[-2:] = [100, 100]
-        self.assertEqual(tuned_runs([base, other], cutoff=200)[0].id, "early")
 
     def test_data_order_of_an_extended_run_never_repeats_a_window(self):
         n_old, n_new = 100, 250

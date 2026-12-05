@@ -295,64 +295,6 @@ class BaselineConfig:
 
 
 @dataclass
-class LRFitConfig:
-    """The best peak learning rate at each width of the learning-rate sweep, and one rule for all of them (`scaling.py`)."""
-
-    group: str = "tinystories-lr"  # W&B group of the sweep (scaling_lr.yaml); its finished runs are read from <runs>/gpt/
-    near: float = 0.12  # a run joins the rule's regression when its loss is within this of its width's best
-    steps: tuple[int, ...] = ()  # read every run's validation loss at these optimizer steps (a constant LR with an EMA makes the first k steps of a long run the same as a k-step run); () = the last step of each run
-    out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
-
-
-@dataclass
-class ScalingConfig:
-    """Fit the loss as a function of model size and tokens on a ladder sweep (`scaling.py`): IsoFLOP profiles, the parametric law, held-out checks."""
-
-    group: str = "tinystories-ladder"  # W&B group of the ladder sweeps (scaling_ladder.yaml and its bracket/seed siblings)
-    params: Literal["total", "body"] = "total"  # N: every parameter (the tied embedding once) or those outside the embedding
-    lr: Literal["tuned", "rule"] = "tuned"  # the run taken for each size: the lowest final loss among the learning rates run at that size (the bracket's), or only the rule's (`rule_lr`)
-    rule_lr: float = 2e-3  # the ladder's base LR (--lr of scaling_ladder.yaml; the peak at width 256, scaled by 256 / width)
-    min_tokens: float = 1e8  # validation rows before this many tokens (the warmup and the early transient, where the loss is not yet a power law) are left out of every fit
-    iso_min_tokens: float = 3e7  # the IsoFLOP profiles use the rows from this many tokens on: a lower cut than the fit's, since with one pass over the corpus a budget needs the small sizes too
-    cuts: tuple[float, ...] = (3e7, 6e7, 1e8, 1.5e8)  # the fit is repeated with the rows from each of these token counts on, to show how much the exponents depend on the cut
-    holdout_tokens: float = 2e8  # the token holdout fits the rows up to this many tokens and predicts those beyond
-    bootstraps: int = 100  # resamples of the runs for the error bars
-    out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
-
-
-@dataclass
-class ShapeConfig:
-    """How the loss depends on the shape of the model at equal compute (`scaling.py`): depth x width, MLP size, head size, context length."""
-
-    group: str = "tinystories-shape"  # W&B group of the shape sweeps (scaling_shape*.yaml, scaling_ff.yaml, ...)
-    flops: tuple[float, ...] = (1e15, 2e15, 2.5e15)  # training budgets to compare the shapes at (read off each run's validation curve)
-    min_tokens: float = 1e7  # a run is left out of a budget it reaches with fewer tokens than this (3x the 200-step warmup: the warmup would decide its loss); 1e7 keeps the largest cells of the grid (22.8M parameters is 1.7e7 tokens at 2.5e15 FLOPs), 3e7 drops everything above about 12M
-    ladder: str = "tinystories-ladder"  # W&B group of the ladder, to check that its aspect-64 runs agree with the grid's ("" = skip)
-    lr_group: str = "tinystories-shape-lr"  # W&B group of the depth x LR runs (scaling_shape_lr.yaml), read with the grid's rule-LR runs of the same width ("" = skip)
-    out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
-
-
-@dataclass
-class OptimConfig:
-    """Optimizer settings (weight decay, AdamW beta2, warmup, tokens per step with the learning rate, gradient clipping, document mask) of one model size, at equal compute (`scaling.py`)."""
-
-    group: str = "tinystories-optim"  # W&B group of the optimizer sweeps (scaling_wd.yaml, scaling_beta2.yaml, scaling_warmup.yaml, scaling_batch.yaml, and sweeps/scaling_misc.sh for the rest)
-    base: str = "tinystories-shape"  # W&B group of the recipe they are compared with: its run of the same size and seed 0, at the ladder's settings
-    flops: tuple[float, ...] = (1e15, 2e15, 2.5e15)  # training budgets to compare at (read off each run's validation curve)
-    min_tokens: float = 3e7  # a run is left out of a budget it reaches with fewer tokens than this
-    out: Path | None = None  # results.json (default <runs>/gpt/scaling/<group>)
-
-
-@dataclass
-class AnnealConfig:
-    """A constant-LR run with EMA against a run that anneals its LR to zero over the same steps (`scaling.py`)."""
-
-    group: str = "tinystories-anneal"  # W&B group of the annealed runs (scaling_anneal.yaml)
-    ladder: str = "tinystories-ladder"  # W&B group of the constant-LR runs they are compared with
-    out: Path | None = None  # figures and results.json (default <runs>/gpt/scaling/<group>)
-
-
-@dataclass
 class DescribeConfig(Config):
     """Print torch's environment, the model of the flags given (its configuration, torchinfo's summary and one forward pass on CPU). Reads no corpus and trains nothing: the vocabulary is `--vocab-size`, 4096 by default. Training flags are accepted and ignored."""
 
