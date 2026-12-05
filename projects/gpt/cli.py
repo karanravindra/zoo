@@ -41,9 +41,9 @@ PROJECT = "gpt"
 
 
 RESUME_MUST_MATCH = (
-    "dataset dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
+    "dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
     "global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema seed"
-).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order
+).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the corpus may differ if it extends the checkpoint's, `check_prefix`)
 
 
 def check_prefix(old: Path, new: Path) -> None:
@@ -82,7 +82,7 @@ def resume_state(cfg: Config, root: Path) -> tuple[dict, list[dict]]:
         print(f"WARNING: unknown data order; roughly {seen:,} windows were seen and a fresh permutation will repeat about that share of them.")
         return ckpt, []
     assert order["seed"] == cfg.seed and order["block_size"] == cfg.block_size, order
-    old_root = corpus_root(cfg.dataset) / old["corpus_build"] if old.get("corpus_build") else root
+    old_root = corpus_root(old["dataset"]) / old["corpus_build"] if old.get("corpus_build") else root  # the checkpoint's own dataset: a run may continue on an extension of it under another name
     check_prefix(old_root, root)
     if "stages" in order:
         return ckpt, order["stages"]

@@ -313,8 +313,11 @@ def mix_corpus(cfg: MixConfig) -> None:
     # where the base's share ends: the end of the document that contains token `base_tokens`
     if cfg.base_tokens > len(base_train):
         raise SystemExit(f"--base-tokens {cfg.base_tokens:,} is more than the base's {len(base_train):,} training tokens")
-    tail = np.asarray(base_train[cfg.base_tokens : cfg.base_tokens + (1 << 20)])
-    base_end = cfg.base_tokens + int(np.nonzero(tail == eot_id)[0][0]) + 1
+    if cfg.base_tokens == len(base_train):  # all of it (a run that continues one on the base needs the whole base as the corpus's first tokens)
+        base_end = cfg.base_tokens
+    else:
+        tail = np.asarray(base_train[cfg.base_tokens : cfg.base_tokens + (1 << 20)])
+        base_end = cfg.base_tokens + int(np.nonzero(tail == eot_id)[0][0]) + 1
     base_bytes = int(meta["num_bytes"] * base_end / meta["length"])  # the share of the base's text, by tokens
     print(f"base {base}: {base_end:,} of its {len(base_train):,} training tokens")
 
