@@ -23,6 +23,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -747,31 +748,73 @@ def surface_at(coef: np.ndarray, u: float, v: float) -> float:
     return float(coef[0] + coef[1] * u + coef[2] * u**2 + coef[3] * u**3 + coef[4] * v + coef[5] * v**2 + coef[6] * u * v)
 
 
-def run_fit_shape(args: ShapeConfig) -> None:
-    runs = load_runs(args.group)
-    if not runs:
-        raise SystemExit(f"no finished runs in group {args.group!r}")
-    d, out = out_dir(args.out, args.group), {}
-    budgets, ln2 = list(args.flops), math.log(2)
-    plain = [r for r in runs if not r.cfg.val_by_pos]
-    base = {(r.cfg.n_layers, r.cfg.dim): r for r in plain if r.cfg.seed == 0 and _variant(r.cfg) == BASE_VARIANT}
-    val = lambda r, c, col=None: _loss_at(r, c, args.min_tokens, col)  # noqa: E731
+LN2 = math.log(2)
+
+
+@dataclass
+class ShapeData:
+    """What the sections of fit-shape share: the grid's runs, the budgets they are compared at, and the results gathered so far."""
+
+    args: ShapeConfig
+    runs: list[Run]
+    plain: list[Run]  # the runs without loss by position
+    base: dict[tuple[int, int], Run]  # (layers, width) -> the cell at the ladder's recipe, seed 0
+    budgets: list[float]
+    out: dict = field(default_factory=dict)  # results.json
+    surf: dict[float, dict | None] = field(default_factory=dict)  # the fitted loss surface at each budget
+    deltas: list[tuple[str, float]] = field(default_factory=list)  # one-factor gaps at the middle budget, for the bar chart
+    joint_bars: list[tuple[str, float, float]] = field(default_factory=list)  # variant offsets (value, standard error) at the middle budget
+
+    @property
+    def mid(self) -> float:
+        return self.budgets[len(self.budgets) // 2]
+
+    @property
+    def layers(self) -> list[int]:
+        return sorted({k[0] for k in self.base})
+
+    @property
+    def dims(self) -> list[int]:
+        return sorted({k[1] for k in self.base})
+
+    def val(self, r: Run, c: float, col: str | None = None) -> float:
+        return _loss_at(r, c, self.args.min_tokens, col)
+
+
+def _kind_key(cfg: Config) -> tuple | None:
+    """Which single factor a variant changes, (name, value), None for the ladder's recipe or a variant that changes several."""
+    if _variant(cfg) == BASE_VARIANT:
+        return None
+    if cfg.ff_mult != 0 and cfg.head_dim == 64:
+        return ("ff_mult", cfg.ff_mult)
+    if cfg.head_dim != 64 and cfg.ff_mult == 0:
+        return ("head_dim", cfg.head_dim)
+    return None
+
+
+def _kind_label(key: tuple) -> str:
+    return f"MLP x{key[1]:g}" if key[0] == "ff_mult" else f"head size {key[1]}"
+
+
+def _shape_header(sd: ShapeData) -> None:
+    runs, plain, base, args = sd.runs, sd.plain, sd.base, sd.args
     print(f"{len(runs)} finished runs in {args.group}: {len(base)} depth x width cells at the ladder's recipe (MLP 8/3, head size 64, context 256), "
           f"{sum(1 for r in plain if r.cfg.seed and _variant(r.cfg) == BASE_VARIANT)} extra seeds, {sum(1 for r in plain if _variant(r.cfg) != BASE_VARIANT)} MLP / head variants, "
           f"{sum(1 for r in runs if r.cfg.val_by_pos)} context-length runs")
-    print(f"compared at {', '.join(f'{c:.1e}' for c in budgets)} FLOPs; a run counts at a budget when it got there with at least {args.min_tokens:.0e} tokens")
-    layers, dims = sorted({k[0] for k in base}), sorted({k[1] for k in base})
-    surf: dict[float, dict | None] = {}
-    rng = np.random.default_rng(0)
+    print(f"compared at {', '.join(f'{c:.1e}' for c in sd.budgets)} FLOPs; a run counts at a budget when it got there with at least {args.min_tokens:.0e} tokens")
 
-    # ---- depth x width
+
+def _depth_width(sd: ShapeData) -> None:
+    """The size and the loss of every depth x width cell, and the loss surface fitted over the cells at each budget."""
+    layers, dims, base = sd.layers, sd.dims, sd.base
+    rng = np.random.default_rng(0)
     print("\n== parameters (millions, embedding included) and aspect ratio (width / layers) ==")
     print("  layers \\ width " + "".join(f"{w:>14}" for w in dims))
     for n_l in layers:
         print(f"  {n_l:>14} " + "".join((f"{base[(n_l, w)].cfg.n_params / 1e6:>7.1f}M a{w / n_l:<4.0f}" if (n_l, w) in base else f"{'':>14}") for w in dims))
-    for c in budgets:
+    for c in sd.budgets:
         print(f"\n== val loss at {c:.1e} FLOPs, depth x width (* = the lowest; - = not reached, or with too few tokens) ==")
-        cells = {k: val(r, c) for k, r in base.items()}
+        cells = {k: sd.val(r, c) for k, r in base.items()}
         best = min((v for v in cells.values() if math.isfinite(v)), default=math.nan)
         print("  layers \\ width " + "".join(f"{w:>9}" for w in dims))
         for n_l in layers:
@@ -779,276 +822,327 @@ def run_fit_shape(args: ShapeConfig) -> None:
                 (f"{cells[(n_l, w)]:>8.4f}{'*' if cells[(n_l, w)] == best else ' '}" if math.isfinite(cells.get((n_l, w), math.nan)) else f"{'-':>9}") for w in dims))
         pts = [(math.log(base[k].n("total") / 1e6), math.log(base[k].cfg.dim / base[k].cfg.n_layers / 64), v) for k, v in cells.items() if math.isfinite(v)]
         s = fit_surface(*(np.array(p) for p in zip(*pts))) if pts else None
-        surf[c] = s
+        sd.surf[c] = s
         if s is None:
             print("  too few cells for a surface")
             continue
-        coef, (u_lo, u_hi) = s["coef"], (min(p[0] for p in pts), max(p[0] for p in pts))
-        s["u_range"] = (u_lo, u_hi)
-        print(f"  surface over {s['n']} cells ({'cubic' if s['n'] >= 14 else 'quadratic'} in ln N, quadratic in ln aspect): rms residual {s['rms']:.4f}; the loss rises {coef[5] * ln2**2:.4f} per octave^2 of aspect away from the best")
-        boots = []
-        for _ in range(200):
-            idx = rng.integers(0, len(pts), len(pts))
-            b = fit_surface(*(np.array([pts[i][j] for i in idx]) for j in range(3)))
-            if b is not None:
-                boots.append(b["coef"])
-        out.setdefault("surface", {})[f"{c:.3g}"] = dict(coef=coef.tolist(), rms=s["rms"], n=s["n"], octave2_curvature=float(coef[5] * ln2**2), best_aspect={}, regret_at_64={})
-        for n_m in (1, 2, 3, 4, 6, 8, 12, 16):
-            u = math.log(n_m)
-            if not u_lo - 0.1 <= u <= u_hi + 0.1:
-                continue
-            v_star = best_log_aspect(coef, u)
-            if not math.isfinite(v_star):
-                print(f"  N = {n_m}M: the loss is not convex in the aspect there (no interior best)")
-                continue
-            reg = float(coef[5] * v_star**2)  # the loss at aspect 64 (v = 0) above the loss at the best aspect, at this N
-            bv = np.array([best_log_aspect(cf, u) for cf in boots])
-            bv = bv[np.isfinite(bv)]
-            br = np.array([cf[5] * best_log_aspect(cf, u) ** 2 for cf in boots if cf[5] > 0])
-            ci = f" (68%: {64 * math.exp(np.percentile(bv, 16)):.0f}..{64 * math.exp(np.percentile(bv, 84)):.0f}; {len(bv)}/{len(boots)} resamples convex)" if len(bv) > 20 else ""
-            print(f"  N = {n_m:>2}M: best aspect {64 * math.exp(v_star):5.0f}{ci}; aspect 64 costs {reg:+.4f}" + (f" (68%: up to {np.percentile(br, 84):.4f})" if len(br) > 20 else ""))
-            out["surface"][f"{c:.3g}"]["best_aspect"][f"{n_m}M"] = 64 * math.exp(v_star)
-            out["surface"][f"{c:.3g}"]["regret_at_64"][f"{n_m}M"] = reg
-        grid_u = np.linspace(u_lo, u_hi, 300)  # the lowest loss at this budget: over the sizes the cells cover, at aspect 64 and at the best aspect of each size
-        v_best = np.array([best_log_aspect(coef, u) for u in grid_u])
-        if np.isfinite(v_best).all():
-            g64 = np.array([surface_at(coef, u, 0.0) for u in grid_u])
-            gbest = np.array([surface_at(coef, u, v) for u, v in zip(grid_u, v_best)])
-            i64, ib = int(g64.argmin()), int(gbest.argmin())
-            edge = " (at the edge of the sizes run: only a bound)" if {i64, ib} & {0, len(grid_u) - 1} else ""
-            print(f"  lowest loss: {g64[i64]:.4f} at aspect 64 (N = {math.exp(grid_u[i64]):.1f}M); {gbest[ib]:.4f} at the best shape (N = {math.exp(grid_u[ib]):.1f}M, aspect {64 * math.exp(v_best[ib]):.0f}), "
-                  f"so the shape buys {g64[i64] - gbest[ib]:.4f}{edge}")
-            out["surface"][f"{c:.3g}"]["lowest"] = dict(aspect64=dict(n_m=float(math.exp(grid_u[i64])), loss=float(g64[i64])),
-                                                       best=dict(n_m=float(math.exp(grid_u[ib])), aspect=float(64 * math.exp(v_best[ib])), loss=float(gbest[ib])))
+        _surface_report(sd, c, s, pts, rng)
 
-    # ---- seed noise and the ladder
+
+def _surface_report(sd: ShapeData, c: float, s: dict, pts: list[tuple[float, float, float]], rng: np.random.Generator) -> None:
+    """The surface at budget `c`: its fit, the best aspect ratio and what aspect 64 costs at a few sizes (with bootstrap intervals), and its lowest point."""
+    coef, (u_lo, u_hi) = s["coef"], (min(p[0] for p in pts), max(p[0] for p in pts))
+    s["u_range"] = (u_lo, u_hi)
+    print(f"  surface over {s['n']} cells ({'cubic' if s['n'] >= 14 else 'quadratic'} in ln N, quadratic in ln aspect): rms residual {s['rms']:.4f}; the loss rises {coef[5] * LN2**2:.4f} per octave^2 of aspect away from the best")
+    boots = []
+    for _ in range(200):
+        idx = rng.integers(0, len(pts), len(pts))
+        b = fit_surface(*(np.array([pts[i][j] for i in idx]) for j in range(3)))
+        if b is not None:
+            boots.append(b["coef"])
+    res = sd.out.setdefault("surface", {})[f"{c:.3g}"] = dict(coef=coef.tolist(), rms=s["rms"], n=s["n"], octave2_curvature=float(coef[5] * LN2**2), best_aspect={}, regret_at_64={})
+    for n_m in (1, 2, 3, 4, 6, 8, 12, 16):
+        u = math.log(n_m)
+        if not u_lo - 0.1 <= u <= u_hi + 0.1:
+            continue
+        v_star = best_log_aspect(coef, u)
+        if not math.isfinite(v_star):
+            print(f"  N = {n_m}M: the loss is not convex in the aspect there (no interior best)")
+            continue
+        reg = float(coef[5] * v_star**2)  # the loss at aspect 64 (v = 0) above the loss at the best aspect, at this N
+        bv = np.array([best_log_aspect(cf, u) for cf in boots])
+        bv = bv[np.isfinite(bv)]
+        br = np.array([cf[5] * best_log_aspect(cf, u) ** 2 for cf in boots if cf[5] > 0])
+        ci = f" (68%: {64 * math.exp(np.percentile(bv, 16)):.0f}..{64 * math.exp(np.percentile(bv, 84)):.0f}; {len(bv)}/{len(boots)} resamples convex)" if len(bv) > 20 else ""
+        print(f"  N = {n_m:>2}M: best aspect {64 * math.exp(v_star):5.0f}{ci}; aspect 64 costs {reg:+.4f}" + (f" (68%: up to {np.percentile(br, 84):.4f})" if len(br) > 20 else ""))
+        res["best_aspect"][f"{n_m}M"] = 64 * math.exp(v_star)
+        res["regret_at_64"][f"{n_m}M"] = reg
+    grid_u = np.linspace(u_lo, u_hi, 300)  # the lowest loss at this budget: over the sizes the cells cover, at aspect 64 and at the best aspect of each size
+    v_best = np.array([best_log_aspect(coef, u) for u in grid_u])
+    if np.isfinite(v_best).all():
+        g64 = np.array([surface_at(coef, u, 0.0) for u in grid_u])
+        gbest = np.array([surface_at(coef, u, v) for u, v in zip(grid_u, v_best)])
+        i64, ib = int(g64.argmin()), int(gbest.argmin())
+        edge = " (at the edge of the sizes run: only a bound)" if {i64, ib} & {0, len(grid_u) - 1} else ""
+        print(f"  lowest loss: {g64[i64]:.4f} at aspect 64 (N = {math.exp(grid_u[i64]):.1f}M); {gbest[ib]:.4f} at the best shape (N = {math.exp(grid_u[ib]):.1f}M, aspect {64 * math.exp(v_best[ib]):.0f}), "
+              f"so the shape buys {g64[i64] - gbest[ib]:.4f}{edge}")
+        res["lowest"] = dict(aspect64=dict(n_m=float(math.exp(grid_u[i64])), loss=float(g64[i64])),
+                             best=dict(n_m=float(math.exp(grid_u[ib])), aspect=float(64 * math.exp(v_best[ib])), loss=float(gbest[ib])))
+
+
+def _seed_noise(sd: ShapeData) -> None:
     print("\n== seed noise: the same cell with more seeds ==")
     noisy = False
-    for k, r0 in sorted(base.items()):
-        seeds = [r for r in plain if (r.cfg.n_layers, r.cfg.dim) == k and _variant(r.cfg) == BASE_VARIANT and r.cfg.peak_lr == r0.cfg.peak_lr]
+    for k, r0 in sorted(sd.base.items()):
+        seeds = [r for r in sd.plain if (r.cfg.n_layers, r.cfg.dim) == k and _variant(r.cfg) == BASE_VARIANT and r.cfg.peak_lr == r0.cfg.peak_lr]
         if len(seeds) < 2:
             continue
         noisy = True
         parts = []
-        for c in budgets:
-            v = np.array([val(r, c) for r in seeds])
+        for c in sd.budgets:
+            v = np.array([sd.val(r, c) for r in seeds])
             if np.isfinite(v).all():
                 parts.append(f"{c:.1e}: std {v.std(ddof=1):.4f} (range {v.max() - v.min():.4f})")
-                out.setdefault("seed_std", {})[f"{r0.label}@{c:.3g}"] = float(v.std(ddof=1))
+                sd.out.setdefault("seed_std", {})[f"{r0.label}@{c:.3g}"] = float(v.std(ddof=1))
         print(f"  {r0.label}, {len(seeds)} seeds: " + "; ".join(parts))
     if not noisy:
         print("  no cell has two seeds")
-    if args.ladder:
-        lad = {(r.cfg.n_layers, r.cfg.dim, round(r.cfg.peak_lr, 9)): r for r in load_runs(args.ladder) if r.cfg.seed == 0}  # a size can have several LRs (the bracket's)
-        print(f"\n== ladder check: the grid's aspect-64 cells against the ladder runs of the same size and LR ({args.ladder}), grid - ladder ==")
-        for k, r0 in sorted(base.items()):
-            lk = (*k, round(r0.cfg.peak_lr, 9))
-            if lk in lad:
-                diffs = [(c, val(r0, c) - val(lad[lk], c)) for c in budgets]
-                print(f"  {r0.label}: " + "  ".join(f"{c:.1e}: {x:+.4f}" for c, x in diffs if math.isfinite(x)))
-        print("  (the grid validates on 524,288 tokens every 200 steps, the ladder on 2M every 500: expect a small constant offset, the same at every size)")
 
-    # ---- the learning rate by depth
-    if args.lr_group:
-        lr_runs = [r for r in load_runs(args.lr_group) if r.cfg.seed == 0]
-        widths = sorted({r.cfg.dim for r in lr_runs})
-        for w in widths:
-            print(f"\n== learning rate by depth at width {w}: val loss at the budgets, the grid's rule-LR run in the middle ({args.lr_group}) ==")
-            for n_l in sorted({r.cfg.n_layers for r in lr_runs if r.cfg.dim == w}):
-                cell = [r for r in lr_runs if r.cfg.dim == w and r.cfg.n_layers == n_l]
-                if (n_l, w) in base:
-                    cell.append(base[(n_l, w)])
-                cell.sort(key=lambda r: r.cfg.peak_lr)
-                parts = []
-                for c in budgets:
-                    pts = [(r.cfg.peak_lr, val(r, c)) for r in cell if math.isfinite(val(r, c))]
-                    if len(pts) < 3:
-                        continue
-                    lr_best, loss_best, edge = lr_optimum(pts)
-                    rule = [v for lr_, v in pts if (n_l, w) in base and math.isclose(lr_, base[(n_l, w)].cfg.peak_lr, rel_tol=1e-6)]
-                    parts.append(f"{c:.1e}: [" + ", ".join(f"{lr_:.1e}: {v:.4f}" for lr_, v in pts) + f"] best LR {lr_best:.1e}{' (at the edge: a bound)' if edge else ''}"
-                                 + (f", the rule's LR costs {rule[0] - loss_best:+.4f}" if rule and not edge else ""))
-                    if not edge:
-                        out.setdefault("lr_by_depth", {})[f"L{n_l}x{w}@{c:.3g}"] = dict(best_lr=lr_best, rule_cost=(rule[0] - loss_best) if rule else None)
-                print(f"  {n_l:>2} layers: " + ("\n             ".join(parts) if parts else "too few runs"))
 
-    # ---- one-factor slices
-    mid = budgets[len(budgets) // 2]
-    deltas: list[tuple[str, float]] = []
+def _ladder_check(sd: ShapeData) -> None:
+    ladder = sd.args.ladder
+    lad = {(r.cfg.n_layers, r.cfg.dim, round(r.cfg.peak_lr, 9)): r for r in load_runs(ladder) if r.cfg.seed == 0}  # a size can have several LRs (the bracket's)
+    print(f"\n== ladder check: the grid's aspect-64 cells against the ladder runs of the same size and LR ({ladder}), grid - ladder ==")
+    for k, r0 in sorted(sd.base.items()):
+        lk = (*k, round(r0.cfg.peak_lr, 9))
+        if lk in lad:
+            diffs = [(c, sd.val(r0, c) - sd.val(lad[lk], c)) for c in sd.budgets]
+            print(f"  {r0.label}: " + "  ".join(f"{c:.1e}: {x:+.4f}" for c, x in diffs if math.isfinite(x)))
+    print("  (the grid validates on 524,288 tokens every 200 steps, the ladder on 2M every 500: expect a small constant offset, the same at every size)")
 
-    def slice_table(title: str, items: list[Run], what, correct_size: bool) -> None:
-        print(f"\n== {title}: val loss minus the ladder's recipe at the same layers x width and compute (negative = better) ==")
-        print("  " + f"{'run':<10}{what[0]:<10}{'N (M)':>8}{'N vs ladder':>13}" + "".join(f"{c:>16.1e}" if correct_size else f"{c:>13.1e}" for c in budgets) + ("   (raw / size-corrected)" if correct_size else ""))
-        for r in sorted(items, key=lambda r: (r.cfg.n_layers, what[1](r))):
-            b = base.get((r.cfg.n_layers, r.cfg.dim))
-            if b is None:
-                continue
-            cells = []
-            for c in budgets:
-                raw = val(r, c) - val(b, c)
-                if not math.isfinite(raw):
-                    cells.append(f"{'-':>16}" if correct_size else f"{'-':>13}")
+
+def _lr_by_depth(sd: ShapeData) -> None:
+    base, lr_group = sd.base, sd.args.lr_group
+    lr_runs = [r for r in load_runs(lr_group) if r.cfg.seed == 0]
+    for w in sorted({r.cfg.dim for r in lr_runs}):
+        print(f"\n== learning rate by depth at width {w}: val loss at the budgets, the grid's rule-LR run in the middle ({lr_group}) ==")
+        for n_l in sorted({r.cfg.n_layers for r in lr_runs if r.cfg.dim == w}):
+            cell = [r for r in lr_runs if r.cfg.dim == w and r.cfg.n_layers == n_l]
+            if (n_l, w) in base:
+                cell.append(base[(n_l, w)])
+            cell.sort(key=lambda r: r.cfg.peak_lr)
+            parts = []
+            for c in sd.budgets:
+                pts = [(r.cfg.peak_lr, sd.val(r, c)) for r in cell if math.isfinite(sd.val(r, c))]
+                if len(pts) < 3:
                     continue
-                adj = raw
-                if correct_size:
-                    s, u_b, u_r = surf.get(c), math.log(b.n("total") / 1e6), math.log(r.n("total") / 1e6)
-                    if s and s["u_range"][0] - 0.05 <= u_r <= s["u_range"][1] + 0.05:  # no correction by extrapolating the surface
-                        v_b = math.log(b.cfg.dim / b.cfg.n_layers / 64)
-                        adj = raw - (surface_at(s["coef"], u_r, v_b) - surface_at(s["coef"], u_b, v_b))
-                    else:
-                        adj = math.nan
-                cells.append((f"{raw:+.4f}/" + (f"{adj:+.4f}" if math.isfinite(adj) else "n/a")).rjust(16) if correct_size else f"{raw:>+13.4f}")
-                if c == mid and math.isfinite(adj):
-                    deltas.append((f"{r.label} {what[0]} {what[1](r)}", adj))
-                    out.setdefault(title.split(" (")[0], {})[f"{r.label} {what[1](r)}@{c:.3g}"] = dict(raw=raw, size_corrected=adj)
-            print("  " + f"{r.label:<10}{str(what[1](r)):<10}{r.n('total') / 1e6:>8.2f}{r.n('total') / b.n('total'):>13.2f}" + "".join(cells))
+                lr_best, loss_best, edge = lr_optimum(pts)
+                rule = [v for lr_, v in pts if (n_l, w) in base and math.isclose(lr_, base[(n_l, w)].cfg.peak_lr, rel_tol=1e-6)]
+                parts.append(f"{c:.1e}: [" + ", ".join(f"{lr_:.1e}: {v:.4f}" for lr_, v in pts) + f"] best LR {lr_best:.1e}{' (at the edge: a bound)' if edge else ''}"
+                             + (f", the rule's LR costs {rule[0] - loss_best:+.4f}" if rule and not edge else ""))
+                if not edge:
+                    sd.out.setdefault("lr_by_depth", {})[f"L{n_l}x{w}@{c:.3g}"] = dict(best_lr=lr_best, rule_cost=(rule[0] - loss_best) if rule else None)
+            print(f"  {n_l:>2} layers: " + ("\n             ".join(parts) if parts else "too few runs"))
 
-    ff = [r for r in plain if r.cfg.seed == 0 and r.cfg.ff_mult != 0 and r.cfg.head_dim == 64 and r.cfg.block_size == 256]
+
+def _slice_table(sd: ShapeData, title: str, items: list[Run], what: tuple[str, Callable[[Run], float]], correct_size: bool) -> None:
+    """One variant factor against the ladder's recipe at the same layers x width and compute; `correct_size` also takes the change of size out with the surface."""
+    budgets, base = sd.budgets, sd.base
+    print(f"\n== {title}: val loss minus the ladder's recipe at the same layers x width and compute (negative = better) ==")
+    print("  " + f"{'run':<10}{what[0]:<10}{'N (M)':>8}{'N vs ladder':>13}" + "".join(f"{c:>16.1e}" if correct_size else f"{c:>13.1e}" for c in budgets) + ("   (raw / size-corrected)" if correct_size else ""))
+    for r in sorted(items, key=lambda r: (r.cfg.n_layers, what[1](r))):
+        b = base.get((r.cfg.n_layers, r.cfg.dim))
+        if b is None:
+            continue
+        cells = []
+        for c in budgets:
+            raw = sd.val(r, c) - sd.val(b, c)
+            if not math.isfinite(raw):
+                cells.append(f"{'-':>16}" if correct_size else f"{'-':>13}")
+                continue
+            adj = raw
+            if correct_size:
+                s, u_b, u_r = sd.surf.get(c), math.log(b.n("total") / 1e6), math.log(r.n("total") / 1e6)
+                if s and s["u_range"][0] - 0.05 <= u_r <= s["u_range"][1] + 0.05:  # no correction by extrapolating the surface
+                    v_b = math.log(b.cfg.dim / b.cfg.n_layers / 64)
+                    adj = raw - (surface_at(s["coef"], u_r, v_b) - surface_at(s["coef"], u_b, v_b))
+                else:
+                    adj = math.nan
+            cells.append((f"{raw:+.4f}/" + (f"{adj:+.4f}" if math.isfinite(adj) else "n/a")).rjust(16) if correct_size else f"{raw:>+13.4f}")
+            if c == sd.mid and math.isfinite(adj):
+                sd.deltas.append((f"{r.label} {what[0]} {what[1](r)}", adj))
+                sd.out.setdefault(title.split(" (")[0], {})[f"{r.label} {what[1](r)}@{c:.3g}"] = dict(raw=raw, size_corrected=adj)
+        print("  " + f"{r.label:<10}{str(what[1](r)):<10}{r.n('total') / 1e6:>8.2f}{r.n('total') / b.n('total'):>13.2f}" + "".join(cells))
+
+
+def _one_factor_slices(sd: ShapeData) -> None:
+    ff = [r for r in sd.plain if r.cfg.seed == 0 and r.cfg.ff_mult != 0 and r.cfg.head_dim == 64 and r.cfg.block_size == 256]
     if ff:
-        slice_table("MLP size (ff_mult: hidden size / width; the ladder's is 8/3 = 2.67)", ff, ("ff_mult", lambda r: r.cfg.ff_mult), True)
+        _slice_table(sd, "MLP size (ff_mult: hidden size / width; the ladder's is 8/3 = 2.67)", ff, ("ff_mult", lambda r: r.cfg.ff_mult), True)
         print("  size-corrected: the raw gap minus the change the fitted surface above gives for moving to the variant's size at the same aspect ratio and compute,"
               " so it is the gap at equal parameters (about equal tokens): what the MLP size does besides changing the size. n/a: the variant is outside the sizes the surface was fitted on.")
-    hd = [r for r in plain if r.cfg.seed == 0 and r.cfg.head_dim != 64 and r.cfg.ff_mult == 0 and r.cfg.block_size == 256]
+    hd = [r for r in sd.plain if r.cfg.seed == 0 and r.cfg.head_dim != 64 and r.cfg.ff_mult == 0 and r.cfg.block_size == 256]
     if hd:
-        slice_table("head size (head_dim; 64 heads of the ladder's width / 64)", hd, ("head_dim", lambda r: r.cfg.head_dim), False)
+        _slice_table(sd, "head size (head_dim; 64 heads of the ladder's width / 64)", hd, ("head_dim", lambda r: r.cfg.head_dim), False)
 
-    # ---- MLP and head size at equal parameters, from one joint fit of the surface and the variants
-    kinds: dict[tuple, str] = {}
-    for r in plain:
-        if r.cfg.block_size != 256 or _variant(r.cfg) == BASE_VARIANT:
+
+def _aspect_slopes(sd: ShapeData, c: float, pts: list, used: list[tuple], kinds: dict[tuple, str], x: np.ndarray, y: np.ndarray) -> list[tuple[str, float, float]]:
+    """Does an MLP offset depend on the aspect ratio? One more column per MLP size with enough cells: the offset's slope in ln aspect."""
+    inter = [k for k in used if k[0] == "ff_mult" and sum(p[3] == k for p in pts) >= 5 and len({round(p[1], 2) for p in pts if p[3] == k}) >= 3]
+    if not inter:
+        return []
+    x2 = np.concatenate([x, np.stack([np.array([p[1] if p[3] == k else 0.0 for p in pts]) for k in inter], axis=1)], axis=1)
+    if not (np.linalg.matrix_rank(x2) == x2.shape[1] and len(y) > x2.shape[1] + 2):
+        return []
+    coef2, *_ = np.linalg.lstsq(x2, y, rcond=None)
+    r2 = y - x2 @ coef2
+    se2 = np.sqrt(np.diag(r2 @ r2 / (len(y) - x2.shape[1]) * np.linalg.inv(x2.T @ x2)))
+    slopes = [(kinds[k], float(coef2[x.shape[1] + i] * LN2), float(se2[x.shape[1] + i] * LN2)) for i, k in enumerate(inter)]
+    for name, sl, e in slopes:
+        sd.out.setdefault("joint_offsets", {})[f"{name} per octave of aspect@{c:.3g}"] = dict(slope=sl, se=e)
+    return slopes
+
+
+def _joint_fit(sd: ShapeData, c: float, cols: list[tuple], kinds: dict[tuple, str], table: dict, residuals: dict) -> list[tuple[str, float, float]] | None:
+    """One fit at budget `c` of the surface plus one offset per variant; fills the table rows, and returns the slopes at the middle budget."""
+    pts = []
+    for r in sd.plain:
+        if r.cfg.block_size != 256 or not math.isfinite(sd.val(r, c)):
             continue
-        if r.cfg.ff_mult != 0 and r.cfg.head_dim == 64:
-            kinds[("ff_mult", r.cfg.ff_mult)] = f"MLP x{r.cfg.ff_mult:g}"
-        elif r.cfg.head_dim != 64 and r.cfg.ff_mult == 0:
-            kinds[("head_dim", r.cfg.head_dim)] = f"head size {r.cfg.head_dim}"
-    joint_bars: list[tuple[str, float, float]] = []
-    if kinds:
-        cols = sorted(kinds, key=lambda k: (k[0] != "ff_mult", k[1]))
-        print("\n== MLP and head size at equal parameters, aspect ratio and compute: one fit of the surface and the variants together ==")
-        print("   (every run and seed of the grid; loss = surface(ln N, ln aspect) + one offset per variant; positive = worse than the ladder's 8/3 MLP and 64-wide heads.")
-        print("    The error is the fit's standard error, which takes the surface to be right. At equal compute a bigger MLP also sees a few percent more tokens (a smaller share of its FLOPs goes to attention")
-        print("    and the output layer), which is part of the offset, as it is of any use of the variant; residuals of the variants at the middle budget follow, a size trend in them would say the offset is no constant.)")
-        print("  " + f"{'variant':<16}" + "".join(f"{c:>18.1e}" for c in budgets))
-        table: dict[tuple, list[str]] = {k: [] for k in cols}
-        residuals: dict[tuple, list[str]] = {k: [] for k in cols}
-        slopes: list[tuple[str, float, float]] = []
-        for c in budgets:
-            pts = []
-            for r in plain:
-                if r.cfg.block_size != 256 or not math.isfinite(val(r, c)):
-                    continue
-                if _variant(r.cfg) == BASE_VARIANT:
-                    key = None
-                elif r.cfg.ff_mult != 0 and r.cfg.head_dim == 64:
-                    key = ("ff_mult", r.cfg.ff_mult)
-                elif r.cfg.head_dim != 64 and r.cfg.ff_mult == 0:
-                    key = ("head_dim", r.cfg.head_dim)
-                else:
-                    continue
-                pts.append((math.log(r.n("total") / 1e6), math.log(r.cfg.dim / r.cfg.n_layers / 64), val(r, c), key, r))
-            used = [k for k in cols if any(p[3] == k for p in pts)]
-            u, v, y = (np.array([p[i] for p in pts]) for i in range(3))
-            x = np.stack([np.ones_like(u), u, u**2, u**3, v, v**2, u * v] + [np.array([1.0 if p[3] == k else 0.0 for p in pts]) for k in used], axis=1)
-            if len(y) < x.shape[1] + 3 or np.linalg.matrix_rank(x) < x.shape[1]:
-                for k in cols:
-                    table[k].append(f"{'-':>18}")
-                continue
-            coef, *_ = np.linalg.lstsq(x, y, rcond=None)
-            resid = y - x @ coef
-            se = np.sqrt(np.diag(resid @ resid / (len(y) - x.shape[1]) * np.linalg.inv(x.T @ x)))
-            for k in cols:
-                if k not in used:
-                    table[k].append(f"{'-':>18}")
-                    continue
-                j = 7 + used.index(k)
-                table[k].append(f"{coef[j]:+.4f} +-{se[j]:.4f}".rjust(18))
-                out.setdefault("joint_offsets", {})[f"{kinds[k]}@{c:.3g}"] = dict(offset=float(coef[j]), se=float(se[j]), rms=float(np.sqrt(resid @ resid / len(y))))
-                if c == mid:
-                    joint_bars.append((kinds[k], float(coef[j]), float(se[j])))
-                    residuals[k] = [f"{p[4].label} (a{p[4].cfg.dim / p[4].cfg.n_layers:.0f}) {resid[i]:+.4f}" for i, p in enumerate(pts) if p[3] == k]
-            if c == mid:  # does an MLP offset depend on the aspect ratio? one more column per MLP size with enough cells: the offset's slope in ln aspect
-                inter = [k for k in used if k[0] == "ff_mult" and sum(p[3] == k for p in pts) >= 5 and len({round(p[1], 2) for p in pts if p[3] == k}) >= 3]
-                if inter:
-                    x2 = np.concatenate([x, np.stack([np.array([p[1] if p[3] == k else 0.0 for p in pts]) for k in inter], axis=1)], axis=1)
-                    if np.linalg.matrix_rank(x2) == x2.shape[1] and len(y) > x2.shape[1] + 2:
-                        coef2, *_ = np.linalg.lstsq(x2, y, rcond=None)
-                        r2 = y - x2 @ coef2
-                        se2 = np.sqrt(np.diag(r2 @ r2 / (len(y) - x2.shape[1]) * np.linalg.inv(x2.T @ x2)))
-                        slopes = [(kinds[k], float(coef2[x.shape[1] + i] * ln2), float(se2[x.shape[1] + i] * ln2)) for i, k in enumerate(inter)]
-                        for name, sl, e in slopes:
-                            out.setdefault("joint_offsets", {})[f"{name} per octave of aspect@{c:.3g}"] = dict(slope=sl, se=e)
+        key = None if _variant(r.cfg) == BASE_VARIANT else _kind_key(r.cfg)
+        if key is None and _variant(r.cfg) != BASE_VARIANT:
+            continue
+        pts.append((math.log(r.n("total") / 1e6), math.log(r.cfg.dim / r.cfg.n_layers / 64), sd.val(r, c), key, r))
+    used = [k for k in cols if any(p[3] == k for p in pts)]
+    u, v, y = (np.array([p[i] for p in pts]) for i in range(3))
+    x = np.stack([np.ones_like(u), u, u**2, u**3, v, v**2, u * v] + [np.array([1.0 if p[3] == k else 0.0 for p in pts]) for k in used], axis=1)
+    if len(y) < x.shape[1] + 3 or np.linalg.matrix_rank(x) < x.shape[1]:
         for k in cols:
-            print("  " + f"{kinds[k]:<16}" + "".join(table[k]))
-        for k in cols:
-            if residuals[k]:
-                print(f"   residuals at {mid:.1e}, {kinds[k]}: " + ", ".join(residuals[k]))
-        if slopes:
-            print(f"   how the offset changes per doubling of the aspect ratio, at {mid:.1e} (+ = the variant gets worse as the model gets wider and shallower): "
-                  + ", ".join(f"{n} {sl:+.4f} +-{e:.4f}" for n, sl, e in slopes))
-    blk = {(r.cfg.n_layers, r.cfg.dim, r.cfg.block_size): r for r in runs if r.cfg.val_by_pos and r.cfg.seed == 0 and r.cfg.ff_mult == 0 and r.cfg.head_dim == 64}
-    if blk:
-        print("\n== context length: val loss by position range minus the 256-token context at the same layers x width and compute (negative = better) ==")
-        print("   (the mean over a window is not comparable across lengths, a longer window has more late, easy positions; ranges every length has are)")
-        for (n_l, w) in sorted({k[:2] for k in blk}):
-            ref = blk.get((n_l, w, 256))
-            if ref is None:
-                continue
-            sizes = sorted(k[2] for k in blk if k[:2] == (n_l, w))
-            for c in budgets:
-                if not math.isfinite(val(ref, c)):
-                    continue
-                print(f"  L{n_l}x{w} at {c:.1e} FLOPs, context " + " ".join(f"{s:>7}" for s in sizes) + "   [tokens seen (M): " + ", ".join(f"{c / blk[(n_l, w, s)].cfg.train_flops_per_token / 1e6:.0f}" for s in sizes) + "]")
-                names = [k for k in ref.pos if int(k.split("_")[-1]) <= 256]
-                for key in names:
-                    row = []
-                    for s in sizes:
-                        x = val(blk[(n_l, w, s)], c, key) - val(ref, c, key) if key in blk[(n_l, w, s)].pos else math.nan
-                        row.append(f"{x:>+7.4f}" if math.isfinite(x) else f"{'-':>7}")
-                        if s != 256 and math.isfinite(x) and c == mid:
-                            out.setdefault("context", {})[f"L{n_l}x{w} {key[9:]} ctx{s}@{c:.3g}"] = x
-                    print(f"    positions {key[len('val/loss_pos_'):].replace('_', '-'):>8}:  " + " ".join(row))
-                allpos = " ".join(f"{val(blk[(n_l, w, s)], c):>7.4f}" for s in sizes)
-                print(f"    all positions (not comparable): {allpos}")
+            table[k].append(f"{'-':>18}")
+        return None
+    coef, *_ = np.linalg.lstsq(x, y, rcond=None)
+    resid = y - x @ coef
+    se = np.sqrt(np.diag(resid @ resid / (len(y) - x.shape[1]) * np.linalg.inv(x.T @ x)))
+    for k in cols:
+        if k not in used:
+            table[k].append(f"{'-':>18}")
+            continue
+        j = 7 + used.index(k)
+        table[k].append(f"{coef[j]:+.4f} +-{se[j]:.4f}".rjust(18))
+        sd.out.setdefault("joint_offsets", {})[f"{kinds[k]}@{c:.3g}"] = dict(offset=float(coef[j]), se=float(se[j]), rms=float(np.sqrt(resid @ resid / len(y))))
+        if c == sd.mid:
+            sd.joint_bars.append((kinds[k], float(coef[j]), float(se[j])))
+            residuals[k] = [f"{p[4].label} (a{p[4].cfg.dim / p[4].cfg.n_layers:.0f}) {resid[i]:+.4f}" for i, p in enumerate(pts) if p[3] == k]
+    return _aspect_slopes(sd, c, pts, used, kinds, x, y) if c == sd.mid else None
 
-    # ---- figures
-    ok_cells = {k: val(r, mid) for k, r in base.items() if math.isfinite(val(r, mid))}
-    if ok_cells:
-        fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
-        grid = np.full((len(layers), len(dims)), np.nan)
-        for (n_l, w), v in ok_cells.items():
-            grid[layers.index(n_l), dims.index(w)] = v
-        im = ax[0].imshow(grid, origin="lower", cmap="viridis_r", aspect="auto")
-        for (n_l, w), v in ok_cells.items():
-            ax[0].text(dims.index(w), layers.index(n_l), f"{v:.3f}\n{base[(n_l, w)].n('total') / 1e6:.1f}M", ha="center", va="center", fontsize=7, color="w")
-        ax[0].set(xticks=range(len(dims)), xticklabels=dims, yticks=range(len(layers)), yticklabels=layers, xlabel="width", ylabel="layers",
-                  title=f"val loss at {mid:.1e} FLOPs (parameters below)")
-        fig.colorbar(im, ax=ax[0])
-        us = np.array([math.log(base[k].n("total") / 1e6) for k in ok_cells])
-        vs = np.array([math.log(k[1] / k[0] / 64) for k in ok_cells])
-        sc = ax[1].scatter(64 * np.exp(vs), list(ok_cells.values()), c=us, cmap="plasma", s=30)
-        fig.colorbar(sc, ax=ax[1], label="ln(parameters / 1M)")
-        if surf.get(mid):
-            xs = np.linspace(vs.min(), vs.max(), 60)
-            for n_m in (2, 4, 8):
-                u = math.log(n_m)
-                if us.min() - 0.1 <= u <= us.max() + 0.1:
-                    cf = surf[mid]["coef"]
-                    ax[1].plot(64 * np.exp(xs), cf[0] + cf[1] * u + cf[2] * u**2 + cf[3] * u**3 + cf[4] * xs + cf[5] * xs**2 + cf[6] * u * xs, lw=1, label=f"fit at {n_m}M")
-        ax[1].axvline(64, color="k", lw=0.8, ls=":")
-        ax[1].set(xscale="log", xlabel="aspect ratio (width / layers); the ladder is 64", ylabel=f"val loss at {mid:.1e} FLOPs")
-        ax[1].legend(fontsize=7)
-        ax[1].grid(alpha=0.3, which="both")
-        save_fig(fig, d / "shape.png")
-    bars = joint_bars or [(n, x, 0.0) for n, x in deltas]
-    if bars:
-        fig, ax = plt.subplots(figsize=(7.5, 0.3 * len(bars) + 1.5))
-        ax.barh([n for n, _, _ in bars], [x for _, x, _ in bars], xerr=[e for _, _, e in bars] if joint_bars else None, color=["C0" if x <= 0 else "C3" for _, x, _ in bars], capsize=2)
-        ax.axvline(0, color="k", lw=0.8)
-        ax.set(xlabel=f"val loss minus the ladder's recipe at {mid:.1e} FLOPs (negative = better)\nat equal parameters, aspect ratio and compute; bars: +- the fit's standard error" if joint_bars
-               else f"val loss minus the ladder's recipe at {mid:.1e} FLOPs (negative = better; MLP variants size-corrected)")
-        ax.tick_params(axis="y", labelsize=7)
-        save_fig(fig, d / "variants.png")
-    save_results(d, out)
+
+def _joint_offsets(sd: ShapeData) -> None:
+    """MLP and head size at equal parameters, from one joint fit of the surface and the variants."""
+    kinds: dict[tuple, str] = {}
+    for r in sd.plain:
+        key = _kind_key(r.cfg)
+        if r.cfg.block_size == 256 and key is not None:
+            kinds[key] = _kind_label(key)
+    if not kinds:
+        return
+    cols = sorted(kinds, key=lambda k: (k[0] != "ff_mult", k[1]))
+    print("\n== MLP and head size at equal parameters, aspect ratio and compute: one fit of the surface and the variants together ==")
+    print("   (every run and seed of the grid; loss = surface(ln N, ln aspect) + one offset per variant; positive = worse than the ladder's 8/3 MLP and 64-wide heads.")
+    print("    The error is the fit's standard error, which takes the surface to be right. At equal compute a bigger MLP also sees a few percent more tokens (a smaller share of its FLOPs goes to attention")
+    print("    and the output layer), which is part of the offset, as it is of any use of the variant; residuals of the variants at the middle budget follow, a size trend in them would say the offset is no constant.)")
+    print("  " + f"{'variant':<16}" + "".join(f"{c:>18.1e}" for c in sd.budgets))
+    table: dict[tuple, list[str]] = {k: [] for k in cols}
+    residuals: dict[tuple, list[str]] = {k: [] for k in cols}
+    slopes: list[tuple[str, float, float]] = []
+    for c in sd.budgets:
+        slopes = _joint_fit(sd, c, cols, kinds, table, residuals) or slopes
+    for k in cols:
+        print("  " + f"{kinds[k]:<16}" + "".join(table[k]))
+    for k in cols:
+        if residuals[k]:
+            print(f"   residuals at {sd.mid:.1e}, {kinds[k]}: " + ", ".join(residuals[k]))
+    if slopes:
+        print(f"   how the offset changes per doubling of the aspect ratio, at {sd.mid:.1e} (+ = the variant gets worse as the model gets wider and shallower): "
+              + ", ".join(f"{n} {sl:+.4f} +-{e:.4f}" for n, sl, e in slopes))
+
+
+def _context_length(sd: ShapeData) -> None:
+    blk = {(r.cfg.n_layers, r.cfg.dim, r.cfg.block_size): r for r in sd.runs if r.cfg.val_by_pos and r.cfg.seed == 0 and r.cfg.ff_mult == 0 and r.cfg.head_dim == 64}
+    if not blk:
+        return
+    print("\n== context length: val loss by position range minus the 256-token context at the same layers x width and compute (negative = better) ==")
+    print("   (the mean over a window is not comparable across lengths, a longer window has more late, easy positions; ranges every length has are)")
+    for (n_l, w) in sorted({k[:2] for k in blk}):
+        ref = blk.get((n_l, w, 256))
+        if ref is None:
+            continue
+        sizes = sorted(k[2] for k in blk if k[:2] == (n_l, w))
+        for c in sd.budgets:
+            if not math.isfinite(sd.val(ref, c)):
+                continue
+            print(f"  L{n_l}x{w} at {c:.1e} FLOPs, context " + " ".join(f"{s:>7}" for s in sizes) + "   [tokens seen (M): " + ", ".join(f"{c / blk[(n_l, w, s)].cfg.train_flops_per_token / 1e6:.0f}" for s in sizes) + "]")
+            names = [k for k in ref.pos if int(k.split("_")[-1]) <= 256]
+            for key in names:
+                row = []
+                for s in sizes:
+                    x = sd.val(blk[(n_l, w, s)], c, key) - sd.val(ref, c, key) if key in blk[(n_l, w, s)].pos else math.nan
+                    row.append(f"{x:>+7.4f}" if math.isfinite(x) else f"{'-':>7}")
+                    if s != 256 and math.isfinite(x) and c == sd.mid:
+                        sd.out.setdefault("context", {})[f"L{n_l}x{w} {key[9:]} ctx{s}@{c:.3g}"] = x
+                print(f"    positions {key[len('val/loss_pos_'):].replace('_', '-'):>8}:  " + " ".join(row))
+            allpos = " ".join(f"{sd.val(blk[(n_l, w, s)], c):>7.4f}" for s in sizes)
+            print(f"    all positions (not comparable): {allpos}")
+
+
+def _shape_figure(sd: ShapeData, d: Path) -> None:
+    """Loss over the depth x width grid at the middle budget, and against the aspect ratio with the fitted surface."""
+    mid, layers, dims, base = sd.mid, sd.layers, sd.dims, sd.base
+    ok_cells = {k: sd.val(r, mid) for k, r in base.items() if math.isfinite(sd.val(r, mid))}
+    if not ok_cells:
+        return
+    fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+    grid = np.full((len(layers), len(dims)), np.nan)
+    for (n_l, w), v in ok_cells.items():
+        grid[layers.index(n_l), dims.index(w)] = v
+    im = ax[0].imshow(grid, origin="lower", cmap="viridis_r", aspect="auto")
+    for (n_l, w), v in ok_cells.items():
+        ax[0].text(dims.index(w), layers.index(n_l), f"{v:.3f}\n{base[(n_l, w)].n('total') / 1e6:.1f}M", ha="center", va="center", fontsize=7, color="w")
+    ax[0].set(xticks=range(len(dims)), xticklabels=dims, yticks=range(len(layers)), yticklabels=layers, xlabel="width", ylabel="layers",
+              title=f"val loss at {mid:.1e} FLOPs (parameters below)")
+    fig.colorbar(im, ax=ax[0])
+    us = np.array([math.log(base[k].n("total") / 1e6) for k in ok_cells])
+    vs = np.array([math.log(k[1] / k[0] / 64) for k in ok_cells])
+    sc = ax[1].scatter(64 * np.exp(vs), list(ok_cells.values()), c=us, cmap="plasma", s=30)
+    fig.colorbar(sc, ax=ax[1], label="ln(parameters / 1M)")
+    if sd.surf.get(mid):
+        xs = np.linspace(vs.min(), vs.max(), 60)
+        for n_m in (2, 4, 8):
+            u = math.log(n_m)
+            if us.min() - 0.1 <= u <= us.max() + 0.1:
+                cf = sd.surf[mid]["coef"]
+                ax[1].plot(64 * np.exp(xs), cf[0] + cf[1] * u + cf[2] * u**2 + cf[3] * u**3 + cf[4] * xs + cf[5] * xs**2 + cf[6] * u * xs, lw=1, label=f"fit at {n_m}M")
+    ax[1].axvline(64, color="k", lw=0.8, ls=":")
+    ax[1].set(xscale="log", xlabel="aspect ratio (width / layers); the ladder is 64", ylabel=f"val loss at {mid:.1e} FLOPs")
+    ax[1].legend(fontsize=7)
+    ax[1].grid(alpha=0.3, which="both")
+    save_fig(fig, d / "shape.png")
+
+
+def _variants_figure(sd: ShapeData, d: Path) -> None:
+    """The MLP and head size variants against the ladder's recipe at the middle budget."""
+    bars = sd.joint_bars or [(n, x, 0.0) for n, x in sd.deltas]
+    if not bars:
+        return
+    fig, ax = plt.subplots(figsize=(7.5, 0.3 * len(bars) + 1.5))
+    ax.barh([n for n, _, _ in bars], [x for _, x, _ in bars], xerr=[e for _, _, e in bars] if sd.joint_bars else None, color=["C0" if x <= 0 else "C3" for _, x, _ in bars], capsize=2)
+    ax.axvline(0, color="k", lw=0.8)
+    ax.set(xlabel=f"val loss minus the ladder's recipe at {sd.mid:.1e} FLOPs (negative = better)\nat equal parameters, aspect ratio and compute; bars: +- the fit's standard error" if sd.joint_bars
+           else f"val loss minus the ladder's recipe at {sd.mid:.1e} FLOPs (negative = better; MLP variants size-corrected)")
+    ax.tick_params(axis="y", labelsize=7)
+    save_fig(fig, d / "variants.png")
+
+
+def run_fit_shape(args: ShapeConfig) -> None:
+    runs = load_runs(args.group)
+    if not runs:
+        raise SystemExit(f"no finished runs in group {args.group!r}")
+    d = out_dir(args.out, args.group)
+    plain = [r for r in runs if not r.cfg.val_by_pos]
+    base = {(r.cfg.n_layers, r.cfg.dim): r for r in plain if r.cfg.seed == 0 and _variant(r.cfg) == BASE_VARIANT}
+    sd = ShapeData(args, runs, plain, base, list(args.flops))
+    _shape_header(sd)
+    _depth_width(sd)
+    _seed_noise(sd)
+    if args.ladder:
+        _ladder_check(sd)
+    if args.lr_group:
+        _lr_by_depth(sd)
+    _one_factor_slices(sd)
+    _joint_offsets(sd)
+    _context_length(sd)
+    _shape_figure(sd, d)
+    _variants_figure(sd, d)
+    save_results(d, sd.out)
 
 
 # ---------------------------------------------------------------- fit-optim
