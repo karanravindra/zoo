@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import cli
 import data
@@ -16,11 +17,30 @@ from config import Config, EvalConfig, PrepareConfig
 import evals
 import synth
 from evals import Scorer, cbt_clean, cbt_items, copa_items, eval_identity, lama_items, run_eval, save_task, story_cloze_items, task_mc, winogrande_items
-from model import Llama
+from model import Llama, MoE
 from prepare import prepare_corpus
 from scaling import Run, tuned_runs
 
 from zoo.data.text import write_token_corpus
+
+
+def moe_cfg(**kw) -> Config:
+    """A tiny DeepSeekMoE model: 3 layers (the first dense), 8 routed experts of hidden size 24 (top 2) and 1 shared."""
+    base = {"vocab_size": 32, "dim": 16, "head_dim": 8, "n_layers": 3, "block_size": 16, "eot_id": 1, "multiple_of": 8, "moe_experts": 8, "moe_top_k": 2, "moe_shared": 1, "moe_expert_mult": 0.5, "moe_impl": "loop"}
+    return Config(**(base | kw))
+
+
+def moe_reference(m: MoE, x: torch.Tensor) -> torch.Tensor:
+    """What a MoE layer computes, one token and one expert at a time."""
+    flat = x.reshape(-1, x.shape[-1])
+    weight, picked = (flat @ m.gate.weight.T).softmax(-1).topk(m.top_k, dim=-1)
+    rows = []
+    for t in range(len(flat)):
+        y = m.shared(flat[t]) if m.shared is not None else torch.zeros_like(flat[t])
+        for w, e in zip(weight[t], picked[t]):
+            y = y + w * (m.experts.w2[e] @ (F.silu(m.experts.w1[e] @ flat[t]) * (m.experts.w3[e] @ flat[t])))
+        rows.append(y)
+    return torch.stack(rows).view_as(x)
 
 
 class GPTTests(unittest.TestCase):
@@ -357,6 +377,145 @@ class GPTTests(unittest.TestCase):
         opt2 = lit2.configure_optimizers()["optimizer"]
         opt2.load_state_dict(state)
         self.assertEqual(len(opt2.param_groups), len(opt.param_groups))
+
+    def test_moe_is_off_by_default_and_a_checkpoint_from_before_it_rebuilds_the_dense_model(self):
+        cfg = Config(vocab_size=32, dim=16, head_dim=8, n_layers=2, block_size=8, eot_id=1)
+        legacy = {k: v for k, v in cfg.__dict__.items() if not k.startswith("moe_")}
+        self.assertEqual(Config.from_dict(legacy), cfg)
+        self.assertFalse(cfg.moe_layers)
+        self.assertEqual(cfg.n_params_active, cfg.n_params)
+        names = [n for n, _ in Llama(cfg).named_parameters()]
+        self.assertFalse([n for n in names if "experts" in n or "gate" in n])
+        self.assertEqual(sum(1 for n in names if n.endswith("mlp.w1.weight")), 2)
+        with self.assertRaises(ValueError):
+            moe_cfg(moe_top_k=9)
+        with self.assertRaises(ValueError):
+            moe_cfg(moe_first_dense=3)  # no layer left for the experts
+
+    def test_moe_parameter_and_flop_counts_follow_what_a_token_uses(self):
+        cfg = moe_cfg()
+        net = Llama(cfg)
+        self.assertEqual(cfg.moe_layers, frozenset({1, 2}))
+        self.assertEqual(cfg.moe_hidden, 24)
+        self.assertEqual(sum(p.numel() for p in net.parameters()), cfg.n_params)
+        routed = sum(p.numel() for n, p in net.named_parameters() if ".experts." in n)
+        self.assertEqual(cfg.n_params_active, cfg.n_params - routed * (8 - 2) // 8)  # a token skips 6 of the 8 routed experts
+        # 6 FLOPs per parameter a token multiplies (router and shared experts included), plus the attention scores
+        d, t, layers = cfg.dim, cfg.block_size, cfg.n_layers
+        mlp_active = sum(p.numel() * (2 if ".experts." in n else 8) // 8 for n, p in net.named_parameters() if ".mlp." in n)
+        self.assertEqual(cfg.train_flops_per_token, 6 * (layers * 4 * d * d + mlp_active + cfg.vocab_size * d) + 12 * layers * t * d)
+
+    def test_moe_layer_sums_the_shared_experts_and_the_top_k_weighted_routed_ones(self):
+        torch.manual_seed(0)
+        m = MoE(moe_cfg())
+        with torch.no_grad():
+            for p in m.parameters():
+                p.normal_(std=0.5)  # the init is small enough to hide a wrong term
+        for shape in ((2, 1, 16), (3, 5, 16)):  # 2 tokens use at most 4 of the 8 experts: some get no token
+            x = torch.randn(shape)
+            torch.testing.assert_close(m(x), moe_reference(m, x))
+        bare = MoE(moe_cfg(moe_shared=0))
+        self.assertIsNone(bare.shared)
+        torch.testing.assert_close(bare(x), moe_reference(bare, x))
+
+    def test_grouped_gemm_dispatch_gives_the_loops_values_and_gradients(self):
+        torch.manual_seed(1)
+        loop = Llama(moe_cfg(moe_impl="loop"))
+        grouped = Llama(moe_cfg(moe_impl="grouped"))
+        with torch.no_grad():
+            for n, p in loop.named_parameters():
+                if "mlp" in n and "norm" not in n:
+                    p.mul_(8 if "gate" not in n else 4)  # the init is small enough to hide a wrong expert; a sharper router
+        grouped.load_state_dict(loop.state_dict())
+        idx = torch.randint(2, 32, (2, 9))
+        probe = torch.randn(2, 9, 16)  # not h.pow(2).sum(): after the final RMSNorm that is constant, and its gradient only rounding noise
+        outs = []
+        for net in (loop, grouped):
+            net.zero_grad()
+            h = net(idx)
+            (h * probe).sum().backward()
+            outs.append((h, {n: p.grad for n, p in net.named_parameters()}))
+        torch.testing.assert_close(outs[0][0], outs[1][0])
+        for n, g in outs[0][1].items():
+            torch.testing.assert_close(outs[1][1][n], g, rtol=1e-4, atol=1e-5 * float(g.abs().max()))  # float rounding, relative to the tensor's size: a wrong expert is off by O(1)
+        self.assertTrue(all(g.abs().sum() > 0 for n, g in outs[0][1].items() if ".experts." in n))  # every stacked expert tensor is trained
+
+    def test_moe_balance_loss_is_one_when_the_router_is_even_and_experts_over_top_k_when_it_collapses(self):
+        m = MoE(moe_cfg())
+        with torch.no_grad():
+            m.gate.weight.zero_()
+        stats = []
+        m(torch.randn(2, 6, 16), stats)
+        self.assertAlmostEqual(float(stats[0][0]), 1.0, places=5)  # equal scores: sum_i f_i P_i = (1/E) sum_i f_i = 1 whichever experts the ties pick
+        with torch.no_grad():
+            m.gate.weight[:2] = 4.0  # with all-ones input every token scores experts 0 and 1 far above the rest, equally
+        stats = []
+        m(torch.ones(2, 6, 16), stats)
+        self.assertAlmostEqual(float(stats[0][0]), 8 / 2, places=4)  # f = E/k on two experts, P = 1/2 on each
+        self.assertAlmostEqual(float(stats[0][1]), 8 / 2 - 1, places=4)  # the two experts carry 12 of the 12 tokens' slots each, against a mean of 3
+
+    def test_moe_balance_loss_trains_the_routers_and_leaves_the_cross_entropy_alone(self):
+        torch.manual_seed(2)
+        lit = pretrain.LitGPT(moe_cfg().__dict__ | {})
+        window = torch.randint(2, 32, (2, 17))
+        ce, balance, imbalance = lit.lm_loss(window, moe=True)
+        torch.testing.assert_close(ce, lit.lm_loss(window))
+        self.assertGreaterEqual(float(balance), len(lit.cfg.moe_layers) * 0.99)  # at least 1 per MoE layer
+        self.assertGreaterEqual(float(imbalance), 0.0)
+        balance.backward()
+        grads = {n for n, p in lit.net.named_parameters() if p.grad is not None and p.grad.abs().sum() > 0}
+        self.assertTrue({f"blocks.{i}.mlp.gate.weight" for i in (1, 2)} <= grads)  # every router learns from it
+        # a router reads the hidden state, so what comes before the last one is trained through it too, but the last MoE layer's experts come after it
+        self.assertFalse([n for n in grads if n.startswith("blocks.2.mlp.") and "gate" not in n], sorted(grads))
+
+    def test_grouped_dispatch_is_one_static_graph_and_the_loop_does_not_recompile_per_batch(self):
+        def graphs(impl: str, fullgraph: bool, batches: int) -> int:
+            torch._dynamo.reset()
+            count = []
+            net = Llama(moe_cfg(moe_impl=impl))
+            compiled = torch.compile(net, backend=lambda gm, _: (count.append(1), gm.forward)[1], fullgraph=fullgraph, dynamic=False)
+            for _ in range(batches):  # new tokens, so new routing and new expert counts, in the same shape
+                compiled(torch.randint(2, 32, (2, 12)), moe_stats=True)
+            return len(count)
+
+        self.assertEqual(graphs("grouped", True, 3), 1)  # no host sync, no data-dependent shape: it traces without a graph break
+        self.assertEqual(graphs("loop", False, 1), graphs("loop", False, 4))  # its split sizes vary with the batch, so it stays out of the compiled graph
+
+    def test_moe_cache_and_full_forward_agree(self):
+        torch.manual_seed(17)
+        idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5], [2, 0, 3, 4, 0, 5, 6]])
+        model = Llama(moe_cfg(block_size=8, doc_mask=True)).eval()
+        with torch.inference_mode():
+            cache = [{} for _ in model.blocks]
+            torch.testing.assert_close(model(idx[:, :3], cache), model(idx[:, :3]))
+            for stop in range(4, idx.shape[1] + 1):
+                torch.testing.assert_close(model(idx[:, stop - 1 : stop], cache)[:, 0], model(idx[:, :stop])[:, -1])
+
+    def test_muon_leaves_the_routed_experts_and_routers_to_adamw(self):
+        cfg = moe_cfg(optimizer="muon", lr=0.002)
+        lit = pretrain.LitGPT(cfg.__dict__ | {})
+        lit.trainer = SimpleNamespace(estimated_stepping_batches=100)
+        opt = lit.configure_optimizers()["optimizer"]
+        muon, adamw = opt.optimizers
+        names = {id(p): n for n, p in lit.net.named_parameters()}
+        in_muon = {names[id(p)] for g in muon.param_groups for p in g["params"]}
+        self.assertEqual(len(in_muon), 3 * 4 + 3 + 2 * 3)  # attention of 3 blocks, the dense MLP, the shared experts of 2 blocks
+        self.assertFalse([n for n in in_muon if "experts" in n or "gate" in n])
+        decayed = {names[id(p)] for g in adamw.param_groups if g["weight_decay"] for p in g["params"]}
+        self.assertTrue({"blocks.1.mlp.experts.w1", "blocks.1.mlp.gate.weight"} <= decayed)  # stacked experts are 3D: still weight-decayed matrices
+        sum((p**2).sum() for p in lit.net.parameters()).backward()
+        opt.step()
+
+    def test_resume_treats_a_flag_the_checkpoint_predates_as_its_default(self):
+        dense = Config(vocab_size=32, dim=16, head_dim=8, n_layers=3, block_size=16, eot_id=1)
+        legacy = {k: v for k, v in dense.__dict__.items() if not k.startswith("moe_")}
+        self.assertEqual(cli.resume_mismatches(legacy, dense), [])
+        moe = moe_cfg()
+        bad = cli.resume_mismatches(legacy, moe)
+        self.assertIn("--moe-experts: checkpoint 0, now 8", bad)
+        self.assertEqual(cli.resume_mismatches(moe.__dict__, moe), [])
+        self.assertEqual(cli.resume_mismatches(moe.__dict__ | {"moe_top_k": 3}, moe), ["--moe-top-k: checkpoint 3, now 2"])
+
 
 class HFTaskTests(unittest.TestCase):
     def test_hf_runs_leave_out_our_token_sets_and_unbuilt_synthetic_sets(self):

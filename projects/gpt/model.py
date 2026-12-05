@@ -4,9 +4,13 @@ Attention is `F.scaled_dot_product_attention`, which runs FlashAttention on CUDA
 sees its own document and attention goes through FlexAttention instead (a BlockMask skips what the mask rules out). With
 `global_layers` only the listed layers keep full attention and the rest see the last `window` tokens (also FlexAttention).
 
+With `moe_experts` the MLP of every layer after the first `moe_first_dense` is a DeepSeekMoE layer (`MoE`): shared experts
+every token uses, plus small routed experts of which each token uses its top `moe_top_k`.
+
 `forward` returns the final normed hidden states, not logits: the training loss is computed from them and
 `classifier_weight` by a cut cross-entropy, so the (batch, block, vocab) logits never exist. `logits` projects hidden
-states when they are needed (sampling, one position at a time).
+states when they are needed (sampling, one position at a time). With `moe_stats` it also returns the routers' balance
+loss and load imbalance, for the training step.
 """
 
 from __future__ import annotations
@@ -81,27 +85,121 @@ class Attention(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, hidden: int = 0):
         super().__init__()
-        self.w1 = nn.Linear(cfg.dim, cfg.hidden_dim, bias=False)  # gate
-        self.w3 = nn.Linear(cfg.dim, cfg.hidden_dim, bias=False)  # up
-        self.w2 = nn.Linear(cfg.hidden_dim, cfg.dim, bias=False)  # down
+        hidden = hidden or cfg.hidden_dim
+        self.w1 = nn.Linear(cfg.dim, hidden, bias=False)  # gate
+        self.w3 = nn.Linear(cfg.dim, hidden, bias=False)  # up
+        self.w2 = nn.Linear(hidden, cfg.dim, bias=False)  # down
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, stats: list | None = None) -> torch.Tensor:  # `stats`: only a mixture of experts fills it
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
-class Block(nn.Module):
+def compute_dtype(x: torch.Tensor) -> torch.dtype:
+    """The dtype matmuls run in: autocast's when it is on, else the tensor's own."""
+    device = x.device.type
+    return torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else x.dtype
+
+
+GROUP_ALIGN = 16  # rows; grouped GEMM wants every expert's group of tokens aligned to 16 bytes (8 rows of bf16), the backward pass included
+
+
+class Experts(nn.Module):
+    """The routed experts of one layer: SwiGLU MLPs of hidden size `moe_hidden`, their weights stacked in (experts, out, in) tensors.
+
+    `forward` takes the tokens already sorted by expert (one row per token and expert it uses) and the number of rows of
+    each expert. Two ways to apply them, with the same result: a grouped GEMM (one kernel for all experts; the groups are
+    padded to `GROUP_ALIGN` rows in a buffer of static size, so there is no host sync and it compiles), or a loop of one
+    matmul per expert."""
+
     def __init__(self, cfg: Config):
+        super().__init__()
+        self.impl = cfg.moe_impl
+        e, d, h = cfg.moe_experts, cfg.dim, cfg.moe_hidden
+        self.w1 = nn.Parameter(torch.empty(e, h, d))  # gate
+        self.w3 = nn.Parameter(torch.empty(e, h, d))  # up
+        self.w2 = nn.Parameter(torch.empty(e, d, h))  # down
+        for w in (self.w1, self.w3, self.w2):  # `Llama` scales w2's init by depth, as it does for the dense MLP's
+            nn.init.normal_(w, std=0.02)
+
+    def forward(self, x: torch.Tensor, expert: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """x: (M, dim) rows sorted by expert; expert: (M,) the expert of each row; counts: (experts,) rows per expert."""
+        grouped = self.impl == "grouped" or (self.impl == "auto" and x.device.type == "cuda" and compute_dtype(x) == torch.bfloat16)
+        return self.grouped(x, expert, counts) if grouped else self.loop(x, counts)
+
+    @torch.compiler.disable  # the split sizes change every batch: compiled, it would recompile each time; this way it is an eager island in the compiled model
+    def loop(self, x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        out = []
+        for e, rows in enumerate(x.split(counts.tolist())):  # an expert that got no token multiplies zero rows
+            out.append(F.linear(F.silu(F.linear(rows, self.w1[e])) * F.linear(rows, self.w3[e]), self.w2[e]))
+        return torch.cat(out)
+
+    def grouped(self, x: torch.Tensor, expert: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        m, n_experts, dtype = len(x), len(counts), compute_dtype(x)
+        padded = (counts + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN
+        ends = padded.cumsum(0)
+        rank = torch.arange(m, device=x.device) - (counts.cumsum(0) - counts)[expert]  # the row's place among its expert's
+        dest = ends[expert] - padded[expert] + rank  # its row in the padded buffer
+        rows = (m + n_experts * (GROUP_ALIGN - 1) + GROUP_ALIGN - 1) // GROUP_ALIGN * GROUP_ALIGN + GROUP_ALIGN  # at most the padding, and a spare group so that offs[-1] < rows, as the kernel requires
+        buf = x.new_zeros(rows, x.shape[1], dtype=dtype).index_copy(0, dest, x.to(dtype))
+        offs = ends.to(torch.int32)
+        w1, w3, w2 = (w.to(dtype).transpose(-2, -1) for w in (self.w1, self.w3, self.w2))  # grouped_mm wants (experts, in, out)
+        h = F.silu(F.grouped_mm(buf, w1, offs=offs)) * F.grouped_mm(buf, w3, offs=offs)
+        return F.grouped_mm(h, w2, offs=offs).index_select(0, dest)
+
+
+class MoE(nn.Module):
+    """A DeepSeekMoE layer (Dai et al. 2024, eq. 9-11): `moe_shared` experts that every token passes through, plus `moe_experts`
+    routed ones of which a token uses the `moe_top_k` with the highest softmax score of a linear router, their output weighted
+    by that score (not renormalised). The shared experts are one SwiGLU `moe_shared` experts wide, which is the same
+    function as that many separate ones summed.
+
+    In training (`stats` given) it also reports the expert-level balance loss (eq. 12-14) of each sequence, averaged over
+    the batch, and the load imbalance of the batch."""
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.n_experts, self.top_k = cfg.moe_experts, cfg.moe_top_k
+        self.gate = nn.Linear(cfg.dim, cfg.moe_experts, bias=False)  # the router
+        self.shared = SwiGLU(cfg, cfg.moe_shared * cfg.moe_hidden) if cfg.moe_shared else None
+        self.experts = Experts(cfg)
+
+    def forward(self, x: torch.Tensor, stats: list | None = None) -> torch.Tensor:
+        b, t, d = x.shape
+        flat_x = x.reshape(-1, d)
+        scores = self.gate(flat_x).float().softmax(-1)  # (tokens, experts)
+        weight, picked = scores.topk(self.top_k, dim=-1)  # (tokens, top_k)
+        picked_flat = picked.reshape(-1)
+        order = picked_flat.argsort(stable=True)  # slots (token, k) sorted by expert
+        token = order // self.top_k
+        counts = torch.zeros(self.n_experts, dtype=torch.long, device=x.device).scatter_add_(0, picked_flat, torch.ones_like(picked_flat))
+        routed = self.experts(flat_x.index_select(0, token), picked_flat[order], counts)  # (tokens * top_k, dim), in sorted order
+        back = torch.empty_like(order).scatter_(0, order, torch.arange(len(order), device=x.device))  # where each slot went
+        routed = routed.index_select(0, back).view(-1, self.top_k, d)
+        y = (routed.float() * weight.unsqueeze(-1)).sum(1).type_as(x)
+        if self.shared is not None:
+            y = y + self.shared(flat_x)
+        if stats is not None:
+            chosen = torch.zeros(b, t, self.n_experts, device=x.device).scatter_(2, picked.view(b, t, -1), 1.0)  # (b, t, experts): 1 where token t uses the expert
+            f = chosen.mean(1) * (self.n_experts / self.top_k)  # eq. 13: 1 for an expert used as much as the average
+            p = scores.view(b, t, -1).mean(1)  # eq. 14
+            load = chosen.sum((0, 1)).detach()
+            stats.append(((f * p).sum(-1).mean(), (load.max() - load.mean()) / load.mean()))  # eq. 12 without alpha_1; (max load - mean load) / mean load
+        return y.view(b, t, d)
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: Config, layer: int = 0):
         super().__init__()
         self.attn_norm = RMSNorm(cfg.dim, cfg.norm_eps)
         self.attn = Attention(cfg)
         self.mlp_norm = RMSNorm(cfg.dim, cfg.norm_eps)
-        self.mlp = SwiGLU(cfg)
+        self.mlp = MoE(cfg) if layer in cfg.moe_layers else SwiGLU(cfg)
 
-    def forward(self, x, cos, sin, cache=None, mask=None) -> torch.Tensor:
+    def forward(self, x, cos, sin, cache=None, mask=None, stats=None) -> torch.Tensor:
         x = x + self.attn(self.attn_norm(x), cos, sin, cache, mask)
-        return x + self.mlp(self.mlp_norm(x))
+        return x + self.mlp(self.mlp_norm(x), stats)
 
 
 class Llama(nn.Module):
@@ -111,14 +209,14 @@ class Llama(nn.Module):
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.in_proj = nn.Linear(cfg.dim, cfg.dim, bias=False) if cfg.input_proj else None
         self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
-        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layers))
+        self.blocks = nn.ModuleList(Block(cfg, i) for i in range(cfg.n_layers))
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
         cos, sin = rope_tables(cfg.dim // cfg.n_heads, cfg.block_size, cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
         self.apply(self._init)
         for name, p in self.named_parameters():  # GPT-2 style: scale the residual-branch outputs by depth
-            if name.endswith(("wo.weight", "w2.weight")):
+            if name.endswith(("wo.weight", "w2.weight", "experts.w2")):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * cfg.n_layers))
 
     @staticmethod
@@ -158,8 +256,12 @@ class Llama(nn.Module):
         rows, pos = torch.arange(b, device=idx.device), torch.arange(t, device=idx.device)
         return mask_mod(rows[:, None, None], 0, pos[None, :, None], pos[None, None, :])[:, None]
 
-    def forward(self, idx: torch.Tensor, cache: list[dict] | None = None) -> torch.Tensor:
+    def forward(self, idx: torch.Tensor, cache: list[dict] | None = None, moe_stats: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """idx: (B, T) token ids, T <= block_size. Returns the normed hidden states (B, T, dim).
+
+        With `moe_stats` (a model with mixture-of-experts layers, in training) it returns `(hidden, balance, imbalance)`:
+        the routers' balance loss `sum_i f_i P_i` summed over the MoE layers (each 1 when the load is even), and their
+        load imbalance (max load - mean load) / mean load, averaged over the layers.
 
         `cache` is a KV cache for generation, a list with one dict per block (start with empty dicts). The first call
         primes it with the whole context; later calls pass only the new token, whose position is the cache length.
@@ -190,9 +292,13 @@ class Llama(nn.Module):
         x = self.tok_emb(idx)
         if self.in_proj is not None:
             x = self.in_proj(x)
+        stats = [] if moe_stats else None
         for i, block in enumerate(self.blocks):
-            x = block(x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask)
-        return self.norm(x)
+            x = block(x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask, stats)
+        if not moe_stats:
+            return self.norm(x)
+        balance, imbalance = (torch.stack(v) for v in zip(*stats))
+        return self.norm(x), balance.sum(), imbalance.mean()
 
     @torch.no_grad()
     def generate(

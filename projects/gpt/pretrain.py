@@ -40,16 +40,24 @@ class LitGPT(L.LightningModule):
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         return self.net.logits(self.net(idx))
 
-    def lm_loss(self, window: torch.Tensor) -> torch.Tensor:
+    def lm_loss(self, window: torch.Tensor, moe: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Mean next-token cross-entropy over a batch of (B, block_size + 1) windows. The tied embedding is the
-        classifier, so with a cut cross-entropy the (B, block_size, vocab) logits never exist."""
+        classifier, so with a cut cross-entropy the (B, block_size, vocab) logits never exist. With `moe` (training a
+        mixture of experts) it returns `(cross-entropy, balance loss, load imbalance)` of the routers, see `Llama.forward`."""
         x, y = window[:, :-1], window[:, 1:]
-        h, w = self.net(x), self.net.classifier_weight
+        balance = imbalance = None
+        if moe:
+            h, balance, imbalance = self.net(x, moe_stats=True)
+        else:
+            h = self.net(x)
+        w = self.net.classifier_weight
         if self.loss_impl == "torch":
-            return F.cross_entropy(F.linear(h, w).float().flatten(0, 1), y.flatten())
-        if "bf16" in self.cfg.precision:
-            h, w = h.bfloat16(), w.bfloat16()  # the kernel wants 16-bit inputs; the residual stream under autocast is fp32
-        return linear_cross_entropy(h, w, y, impl=self.loss_impl)
+            loss = F.cross_entropy(F.linear(h, w).float().flatten(0, 1), y.flatten())
+        else:
+            if "bf16" in self.cfg.precision:
+                h, w = h.bfloat16(), w.bfloat16()  # the kernel wants 16-bit inputs; the residual stream under autocast is fp32
+            loss = linear_cross_entropy(h, w, y, impl=self.loss_impl)
+        return (loss, balance, imbalance) if moe else loss
 
     def token_losses(self, window: torch.Tensor) -> torch.Tensor:
         """The next-token cross-entropy of every position, (B, block_size): `lm_loss` without the mean."""
@@ -68,12 +76,19 @@ class LitGPT(L.LightningModule):
         return list(zip(edges[:-1], edges[1:]))
 
     def training_step(self, window: torch.Tensor, batch_idx: int) -> torch.Tensor:
-        loss = self.lm_loss(window)
+        cfg = self.cfg
+        if cfg.moe_experts:  # the balance loss trains the routers; train/loss and val/loss stay plain cross-entropy
+            loss, balance, imbalance = self.lm_loss(window, moe=True)
+            self.log("train/moe_balance", balance / len(cfg.moe_layers), on_step=True, on_epoch=False, batch_size=len(window))  # 1 = every expert gets its share, up to moe_experts / moe_top_k when a few take everything
+            self.log("train/moe_imbalance", imbalance, on_step=True, on_epoch=False, batch_size=len(window))  # (busiest expert's load - mean) / mean, 0 = even
+            total = loss + cfg.moe_aux * balance
+        else:
+            loss = total = self.lm_loss(window)
         self.tokens_seen += (window.shape[1] - 1) * window.shape[0] * self.trainer.world_size
         self.log("train/loss", loss, on_step=True, on_epoch=False, batch_size=len(window))
         self.log("train/tokens_seen", float(self.tokens_seen), on_step=True, on_epoch=False)
         self.log("train/flops", self.tokens_seen * self.cfg.train_flops_per_token, on_step=True, on_epoch=False)
-        return loss
+        return total
 
     def validation_step(self, window: torch.Tensor, batch_idx: int) -> None:
         if self.cfg.val_by_pos:  # the same mean as lm_loss, plus the mean over each range of positions
@@ -112,7 +127,7 @@ class LitGPT(L.LightningModule):
     def on_fit_start(self) -> None:
         """Adds what the config implies (and a W&B chart cannot compute) to the logged config: model size, FLOPs per token, peak LR."""
         cfg = self.cfg
-        derived = {"n_params": cfg.n_params, "n_params_body": cfg.n_params_body, "flops_per_token": cfg.train_flops_per_token, "peak_lr": cfg.peak_lr}
+        derived = {"n_params": cfg.n_params, "n_params_active": cfg.n_params_active, "n_params_body": cfg.n_params_body, "flops_per_token": cfg.train_flops_per_token, "peak_lr": cfg.peak_lr}
         for lg in self.loggers:
             lg.log_hyperparams(derived)
 
@@ -129,7 +144,7 @@ class LitGPT(L.LightningModule):
     def configure_optimizers(self):
         cfg = self.cfg
         named = list(self.net.named_parameters())
-        muon = [p for n, p in named if cfg.optimizer == "muon" and p.ndim == 2 and n.startswith("blocks.")]  # torch's Muon takes 2D matrices only
+        muon = [p for n, p in named if cfg.optimizer == "muon" and p.ndim == 2 and n.startswith("blocks.") and not n.endswith("mlp.gate.weight")]  # torch's Muon takes 2D matrices only: the routed experts (stacked, 3D) and the routers stay on AdamW
         taken = {id(p) for p in muon}
         rest = [p for _, p in named if id(p) not in taken]
         groups = [{"params": [p for p in rest if p.ndim >= 2], "weight_decay": cfg.weight_decay}, {"params": [p for p in rest if p.ndim < 2], "weight_decay": 0.0}]

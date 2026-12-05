@@ -44,6 +44,7 @@ PROJECT = "gpt"
 
 RESUME_MUST_MATCH = (
     "dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
+    "moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense moe_aux "
     "global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema seed"
 ).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the corpus may differ if it extends the checkpoint's, `check_prefix`)
 
@@ -66,11 +67,18 @@ def check_prefix(old: Path, new: Path) -> None:
                 raise SystemExit(f"--resume: the {split} tokens of {new} differ from those of the checkpoint's corpus {old} (from token {i:,}): it is not an extension of it")
 
 
+def resume_mismatches(old: dict, cfg: Config) -> list[str]:
+    """The `RESUME_MUST_MATCH` flags whose value differs from the checkpoint's config `old`. A flag the checkpoint predates
+    counts as its default, so a checkpoint made before `--moe-experts` existed is a dense model."""
+    default = lambda f: Config.__dataclass_fields__[f].default
+    return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f, default(f)) != getattr(cfg, f)]
+
+
 def resume_state(cfg: Config, root: Path) -> tuple[dict, list[dict]]:
     """Validates `--resume` against the checkpoint and returns it with the data order stages of the run it continues."""
     ckpt = torch.load(cfg.resume, map_location="cpu", weights_only=False)
     old = ckpt["hyper_parameters"]["cfg"]
-    bad = [f"--{f.replace('_', '-')}: checkpoint {old.get(f)!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f) != getattr(cfg, f)]
+    bad = resume_mismatches(old, cfg)
     if bad:
         raise SystemExit("--resume: these differ from the checkpoint's run (pass the same values):\n  " + "\n  ".join(bad))
     if cfg.lr_schedule != "constant":
@@ -123,6 +131,8 @@ def pretrain(cfg: Config) -> None:
         print(f"LR: the peak until step {start:,}, then a linear decay to {cfg.min_lr_ratio:g} x peak over the last {cfg.cooldown:,} steps")
     tokens = cfg.max_steps * cfg.global_batch
     print(f"{cfg.dataset}: {train_meta['length']:,} train tokens; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
+    if cfg.moe_experts:
+        print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
     module = LitGPT(asdict(cfg))
     module.prev_stages, module.n_windows = stages, (train_meta["length"] - 1) // cfg.block_size
@@ -183,6 +193,9 @@ def describe(cfg: DescribeConfig) -> None:
     print(f"  selected device {get_device()}, default dtype {torch.get_default_dtype()}, threads {torch.get_num_threads()}")
     print("== model")
     print(f"  {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_heads} heads x {cfg.head_dim}, MLP hidden {cfg.hidden_dim}, block_size {cfg.block_size}, vocab {cfg.vocab_size}, tied {cfg.tie_embeddings}, input_proj {cfg.input_proj}")
+    if cfg.moe_experts:
+        print(f"  MoE layers {sorted(i + 1 for i in cfg.moe_layers)}: {cfg.moe_shared} shared + {cfg.moe_experts} routed experts of hidden size {cfg.moe_hidden} (top {cfg.moe_top_k}), {cfg.moe_impl} dispatch; the other layers are dense")
+        print(f"  {cfg.n_params_active / 1e6:.2f}M of the parameters are active per token")
     print(f"  {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), {cfg.train_flops_per_token:.3e} training FLOPs per token")
     summary(Llama(cfg).eval(), input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=3)
 

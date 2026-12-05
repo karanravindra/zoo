@@ -42,6 +42,14 @@ class Config(RunConfig):
     doc_mask: bool = False  # attention stays inside a document (FlexAttention); off = plain causal attention (flash)
     global_layers: str = ""  # comma-separated 1-indexed layers that keep full attention, e.g. "1,2,3,4": every other layer attends to the last `window` tokens only (FlexAttention); "" = every layer is global
     window: int = 512  # sliding-window length of the layers not in `global_layers` (a window of block_size or more is full attention)
+    # DeepSeekMoE (Dai et al. 2024), a mixture of experts in place of the MLP
+    moe_experts: int = 0  # > 0: routed experts per MoE layer (64 in DeepSeekMoE 16B); 0 = a dense model
+    moe_top_k: int = 6  # routed experts each token uses, the top softmax scores of the router
+    moe_shared: int = 2  # shared experts every token passes through, computed as one MLP that many experts wide
+    moe_expert_mult: float = 0.25  # an expert's hidden size as a fraction of the dense MLP's (the paper's 1/m)
+    moe_first_dense: int = 1  # leading layers that keep a dense MLP (the paper's load balance converges slowest there)
+    moe_aux: float = 0.001  # expert balance-loss weight, added to the training loss only; 0 = none, the router may collapse
+    moe_impl: Literal["auto", "grouped", "loop"] = "auto"  # grouped = torch's grouped GEMM (bf16 on CUDA), loop = a matmul per expert (any device, slower); auto picks
     # optimization (steps, not epochs: a pretraining run is usually less than one pass over the corpus)
     epochs: int = -1  # no epoch limit, `max_steps` ends the run
     max_steps: int = 5000  # optimizer steps (set from max_flops when that is)
@@ -81,6 +89,7 @@ class Config(RunConfig):
         if self.aspect:
             self.dim = self.aspect * self.n_layers
         self.window_layers  # validates global_layers and window
+        _ = self.moe_layers  # validates the moe_* fields
         if self.micro_tokens:
             self.batch_size = max(min(self.micro_tokens, self.global_batch // self.devices) // self.block_size, 1)
 
@@ -98,9 +107,28 @@ class Config(RunConfig):
         return frozenset() if self.window >= self.block_size else frozenset(range(self.n_layers)) - {i - 1 for i in keep}
 
     @property
+    def moe_layers(self) -> frozenset[int]:
+        """The 0-indexed layers whose MLP is a mixture of experts: all but the first `moe_first_dense`. Empty for a dense model (`moe_experts` 0)."""
+        if not self.moe_experts:
+            return frozenset()
+        if not 1 <= self.moe_top_k <= self.moe_experts:
+            raise ValueError(f"moe_top_k must be between 1 and moe_experts ({self.moe_experts}), got {self.moe_top_k}")
+        if self.moe_shared < 0 or self.moe_expert_mult <= 0 or self.moe_aux < 0:
+            raise ValueError("moe_shared and moe_aux cannot be negative and moe_expert_mult must be positive")
+        if not 0 <= self.moe_first_dense < self.n_layers:
+            raise ValueError(f"moe_first_dense must leave at least one MoE layer: 0 <= moe_first_dense < n_layers ({self.n_layers}), got {self.moe_first_dense}")
+        return frozenset(range(self.moe_first_dense, self.n_layers))
+
+    @property
     def hidden_dim(self) -> int:
         h = int(self.ff_mult * self.dim) if self.ff_mult else int(2 * (4 * self.dim) / 3)
         return self.multiple_of * ((h + self.multiple_of - 1) // self.multiple_of)
+
+    @property
+    def moe_hidden(self) -> int:
+        """The hidden size of one expert: `moe_expert_mult` of the dense MLP's, rounded up to a multiple of `multiple_of`."""
+        h = int(self.moe_expert_mult * self.hidden_dim)
+        return self.multiple_of * max((h + self.multiple_of - 1) // self.multiple_of, 1)
 
     @property
     def peak_lr(self) -> float:
@@ -110,13 +138,21 @@ class Config(RunConfig):
     @property
     def n_params_body(self) -> int:
         """Parameters outside the token embedding (and the untied output matrix): the blocks, the final norm and the input projection."""
-        d, h = self.dim, self.hidden_dim
-        return self.n_layers * (4 * d * d + 3 * d * h + 2 * d) + d + (d * d if self.input_proj else 0)
+        d, h, he, e = self.dim, self.hidden_dim, self.moe_hidden, self.moe_experts
+        n_moe = len(self.moe_layers)
+        dense_mlp = 3 * d * h
+        moe_mlp = d * e + 3 * d * he * (self.moe_shared + e)  # the router, the shared experts and the routed ones
+        return self.n_layers * (4 * d * d + 2 * d) + (self.n_layers - n_moe) * dense_mlp + n_moe * moe_mlp + d + (d * d if self.input_proj else 0)
 
     @property
     def n_params(self) -> int:
         """All parameters; a tied embedding counts once, an untied output matrix is a second one."""
         return self.n_params_body + (1 if self.tie_embeddings else 2) * self.vocab_size * self.dim
+
+    @property
+    def n_params_active(self) -> int:
+        """The parameters one token uses: `n_params`, less the routed experts it is not sent to. Equal to `n_params` for a dense model."""
+        return self.n_params - len(self.moe_layers) * 3 * self.dim * self.moe_hidden * (self.moe_experts - self.moe_top_k)
 
     @property
     def n_heads(self) -> int:
@@ -136,12 +172,14 @@ class Config(RunConfig):
     def train_flops_per_token(self) -> float:
         """Forward + backward FLOPs per token at the full context: matmuls only, 2 FLOPs per multiply-add, the
         backward pass costing two forwards (the "6 * params * tokens" rule, plus attention). Norms, RoPE and
-        activations are left out; causal masking is not credited, so attention counts every position (a windowed layer, `window` of them)."""
+        activations are left out; causal masking is not credited, so attention counts every position (a windowed layer, `window` of them).
+        A mixture-of-experts layer counts what a token uses: the router, the shared experts and its `moe_top_k` routed ones (not all `moe_experts`)."""
         d, t = self.dim, self.block_size
-        n_local = len(self.window_layers)
+        n_local, n_moe = len(self.window_layers), len(self.moe_layers)
         attn = lambda span: 8 * d * d + 4 * span * d  # q, k, v, o projections; QK^T and the weighted sum over span positions  # noqa: E731
         mlp = 6 * d * self.hidden_dim  # the three SwiGLU matrices
-        forward = (self.n_layers - n_local) * attn(t) + n_local * attn(self.window) + self.n_layers * mlp + 2 * self.vocab_size * d  # plus the output projection
+        moe = 2 * d * self.moe_experts + 6 * d * self.moe_hidden * (self.moe_shared + self.moe_top_k)  # router, then three matrices per active expert
+        forward = (self.n_layers - n_local) * attn(t) + n_local * attn(self.window) + (self.n_layers - n_moe) * mlp + n_moe * moe + 2 * self.vocab_size * d  # plus the output projection
         return 3 * forward
 
     def budget_steps(self, train_tokens: int) -> int:
