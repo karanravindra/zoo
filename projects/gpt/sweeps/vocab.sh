@@ -21,9 +21,9 @@ BATCH=${BATCH:-16384 32768}  # tokens per optimizer step, pinned so a change of 
 failed=()
 for layers in $LAYERS; do
     for vocab in $VOCABS; do
-        name="vocab-$vocab-l$layers"
+        name="vocab-$vocab-l$layers"  # for the failure report only: the run keeps its generated name, since the config says the same
         cmd=(uv run projects/gpt/cli.py pretrain
-            --group vocab --name "$name"
+            --group vocab --tags phase1
             --tokenizer base --vocab-size "$vocab" --mix fineweb-edu=1
             --val-sources fineweb-edu,wiki,code,math,books,chat
             --n-layers "$layers" --aspect 64 --global-batch "$BATCH" --max-flops "$FLOPS")
