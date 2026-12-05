@@ -111,15 +111,15 @@ def pretrain(cfg: Config) -> None:
     cfg.tokens_per_byte = val_meta["length"] / val_meta["num_bytes"]
     ckpt, stages = resume_state(cfg, root) if cfg.resume else (None, [])
     seen = consumed(stages)
-    if cfg.max_flops:  # needs the vocabulary above: the output projection is part of the FLOPs per token
-        wanted = int(cfg.max_flops / (cfg.train_flops_per_token * cfg.global_batch))
+    if cfg.max_flops or cfg.tokens_per_param:  # needs the vocabulary above: the output projection is part of the parameters and the FLOPs per token
+        wanted = cfg.budget_wanted
         cfg.max_steps = cfg.budget_steps(train_meta["length"])
         if wanted > cfg.max_steps + cfg.val_every:
-            print(f"WARNING: max_flops {cfg.max_flops:.1e} needs {wanted:,} steps but one pass over the {train_meta['length']:,}-token corpus is {cfg.max_steps:,}: capped, because more would repeat data (prepare a bigger corpus for a longer run)")
+            print(f"WARNING: {f'max_flops {cfg.max_flops:.1e}' if cfg.max_flops else f'tokens_per_param {cfg.tokens_per_param:g}'} needs {wanted:,} steps but one pass over the {train_meta['length']:,}-token corpus is {cfg.max_steps:,}: capped, because more would repeat data (prepare a bigger corpus for a longer run)")
     if ckpt is not None:
         done = ckpt["global_step"]
         if cfg.max_steps <= done:
-            raise SystemExit(f"--resume: the checkpoint is at step {done:,} and the budget is {cfg.max_steps:,} steps in total: raise --max-flops (it is the run's total, not the extra)")
+            raise SystemExit(f"--resume: the checkpoint is at step {done:,} and the budget is {cfg.max_steps:,} steps in total: raise --max-flops or --tokens-per-param (they are the run's total, not the extra)")
         print(f"Resuming {cfg.resume} at step {done:,} ({ckpt['tokens_seen']:,} tokens): {cfg.max_steps - done:,} more steps on {(train_meta['length'] - 1) // cfg.block_size - len(seen):,} unseen windows")
     if cfg.cooldown:
         start = cfg.max_steps - cfg.cooldown
@@ -133,7 +133,7 @@ def pretrain(cfg: Config) -> None:
     print(f"{cfg.dataset}: {train_meta['length']:,} train tokens; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
     if cfg.moe_experts:
         print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
-    print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
+    print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens / cfg.n_params_active:.1f} per parameter = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
     module = LitGPT(asdict(cfg))
     module.prev_stages, module.n_windows = stages, (train_meta["length"] - 1) // cfg.block_size
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)

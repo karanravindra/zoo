@@ -516,6 +516,23 @@ class GPTTests(unittest.TestCase):
         self.assertEqual(cli.resume_mismatches(moe.__dict__, moe), [])
         self.assertEqual(cli.resume_mismatches(moe.__dict__ | {"moe_top_k": 3}, moe), ["--moe-top-k: checkpoint 3, now 2"])
 
+    def test_tokens_per_param_sets_the_steps(self) -> None:
+        """A token budget is steps x global_batch = ratio x parameters: the total with the embedding for a dense model, the active ones for a MoE."""
+        many = 10**9  # a corpus too big to cap it
+        dense = Config(vocab_size=32, dim=16, head_dim=8, n_layers=2, block_size=16, eot_id=1, multiple_of=8, global_batch=256, batch_size=16, val_every=10, tokens_per_param=40.0)
+        self.assertEqual(dense.n_params_active, dense.n_params)
+        steps = dense.budget_steps(many)
+        self.assertEqual(steps, int(40 * dense.n_params / 256) // 10 * 10)
+        self.assertLess(abs(steps * 256 / dense.n_params - 40), 10 * 256 / dense.n_params + 1)  # within one validation interval of 40 tokens per parameter
+        self.assertNotEqual(steps, int(40 * dense.n_params_body / 256) // 10 * 10)  # not the body count: the embedding is in
+        moe = moe_cfg(global_batch=256, batch_size=16, val_every=10, tokens_per_param=40.0)
+        self.assertLess(moe.n_params_active, moe.n_params)
+        self.assertEqual(moe.budget_steps(many), int(40 * moe.n_params_active / 256) // 10 * 10)
+        capped = Config(**(dense.__dict__ | {"tokens_per_param": 1e6}))
+        self.assertEqual(capped.budget_steps(256 * 100 + 1), 100)  # one pass: 1,600 windows, 16 per step (one micro-batch of 16 x 16 tokens)
+        with self.assertRaises(ValueError):
+            Config(**(dense.__dict__ | {"max_flops": 1e12}))  # both budgets set
+
 
 class HFTaskTests(unittest.TestCase):
     def test_hf_runs_leave_out_our_token_sets_and_unbuilt_synthetic_sets(self):

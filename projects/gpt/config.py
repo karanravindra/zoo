@@ -52,8 +52,9 @@ class Config(RunConfig):
     moe_impl: Literal["auto", "grouped", "loop"] = "auto"  # grouped = torch's grouped GEMM (bf16 on CUDA), loop = a matmul per expert (any device, slower); auto picks
     # optimization (steps, not epochs: a pretraining run is usually less than one pass over the corpus)
     epochs: int = -1  # no epoch limit, `max_steps` ends the run
-    max_steps: int = 5000  # optimizer steps (set from max_flops when that is)
+    max_steps: int = 5000  # optimizer steps (set from max_flops or tokens_per_param when one is)
     max_flops: float = 0.0  # > 0: train to this many FLOPs: max_steps = max_flops / (flops per token * global_batch), at most one pass over the corpus, so every size of a scaling-law sweep gets the same compute
+    tokens_per_param: float = 0.0  # > 0: train to this many tokens per parameter (active ones, embedding included), at most one pass; not with max_flops
     global_batch: int = 16_384  # tokens per optimizer step, over all devices; gradient accumulation fills what batch_size does not
     batch_size: int = 64  # sequences per device in one micro-batch (lower it if the GPU runs out of memory)
     micro_tokens: int = 0  # > 0: sets batch_size so that a micro-batch is this many tokens (at most global_batch / devices), whatever block_size is: a sweep over block_size or global_batch then needs no gradient accumulation
@@ -90,6 +91,8 @@ class Config(RunConfig):
             self.dim = self.aspect * self.n_layers
         self.window_layers  # validates global_layers and window
         _ = self.moe_layers  # validates the moe_* fields
+        if self.max_flops and self.tokens_per_param:
+            raise ValueError("set max_flops or tokens_per_param, not both: each decides max_steps")
         if self.micro_tokens:
             self.batch_size = max(min(self.micro_tokens, self.global_batch // self.devices) // self.block_size, 1)
 
@@ -182,15 +185,22 @@ class Config(RunConfig):
         forward = (self.n_layers - n_local) * attn(t) + n_local * attn(self.window) + (self.n_layers - n_moe) * mlp + n_moe * moe + 2 * self.vocab_size * d  # plus the output projection
         return 3 * forward
 
+    @property
+    def budget_wanted(self) -> int:
+        """The steps `max_flops` or `tokens_per_param` ask for, before the one-pass cap and the rounding to `val_every`.
+        `tokens_per_param` counts `n_params_active`: the total with the embedding for a dense model, and what a token uses for a MoE."""
+        if self.max_flops:
+            return int(self.max_flops / (self.train_flops_per_token * self.global_batch))
+        return int(self.tokens_per_param * self.n_params_active / self.global_batch)
+
     def budget_steps(self, train_tokens: int) -> int:
-        """`max_steps` for the `max_flops` budget: the steps that spend it, at most one pass over `train_tokens` (so no
-        window repeats), rounded down to a multiple of `val_every` so that the last step is validated."""
-        by_flops = int(self.max_flops / (self.train_flops_per_token * self.global_batch))
+        """`max_steps` for the `max_flops` or `tokens_per_param` budget: the steps that spend it, at most one pass over
+        `train_tokens` (so no window repeats), rounded down to a multiple of `val_every` so that the last step is validated."""
         windows = (train_tokens - 1) // self.block_size
         per_epoch = windows // (self.batch_size * self.devices) // self.grad_accum
-        steps = min(by_flops, per_epoch) // self.val_every * self.val_every
+        steps = min(self.budget_wanted, per_epoch) // self.val_every * self.val_every
         if steps < 1:
-            raise ValueError(f"max_flops {self.max_flops:.1e} is less than one validation interval ({self.val_every} steps) of this model")
+            raise ValueError(f"the budget (max_flops {self.max_flops:.1e}, tokens_per_param {self.tokens_per_param:g}) is less than one validation interval ({self.val_every} steps) of this model")
         return steps
 
 
