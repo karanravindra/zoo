@@ -1,6 +1,6 @@
 """Download the StarGAN v2 image datasets (AFHQv2, CelebA-HQ).
 
-`python -m zoo.data.stargan afhq_v2 celeba_hq`
+`download(name, root)` fetches one dataset (`afhq_v2` or `celeba_hq`).
 
 URLs come from https://github.com/clovaai/stargan-v2/blob/master/download.sh. Each
 dataset is extracted to `<root>/<name>/<split>/<class>/<image>`, which is the layout
@@ -14,7 +14,6 @@ Their splits are roles matched by position, so the combined "test" split is AFHQ
 
 from __future__ import annotations
 
-import argparse
 import shutil
 import urllib.request
 import zipfile
@@ -87,16 +86,3 @@ def download(name: str, root: str | Path = "data") -> Path:
     shutil.rmtree(staging, ignore_errors=True)
     zip_path.unlink()
     return out
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("datasets", nargs="+", choices=sorted(DATASETS))
-    p.add_argument("--root", default="data")
-    args = p.parse_args()
-    for name in args.datasets:
-        print(f"{name}: {download(name, args.root)}")
-
-
-if __name__ == "__main__":
-    main()
