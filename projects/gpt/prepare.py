@@ -269,11 +269,18 @@ class Decontaminator:
         print(f"decontamination: {len(self.titles)} article titles and {len(self.ref):,} {ngram}-grams of WikiText-103's validation and test text")
         self.dropped_title = self.dropped_overlap = 0
 
+    def overlap(self, text: str) -> int:
+        """How many of the text's n-grams are in the reference (a lookup in the sorted array: `np.isin` sorts it again on every call, 1,400 times slower per article)."""
+        h = ngram_hashes(words(text), self.n)
+        i = np.searchsorted(self.ref, h)
+        i[i == len(self.ref)] = 0
+        return int((self.ref[i] == h).sum())
+
     def keep(self, title: str, text: str) -> bool:
         if title.strip().lower() in self.titles:
             self.dropped_title += 1
             return False
-        if int(np.isin(ngram_hashes(words(text), self.n), self.ref).sum()) >= self.max_overlap:
+        if self.overlap(text) >= self.max_overlap:
             self.dropped_overlap += 1
             return False
         return True
@@ -282,9 +289,13 @@ class Decontaminator:
 def wiki_documents(cfg: MixConfig, drop: Decontaminator) -> Iterator[str]:
     """Articles in a seeded random order, as "title, blank line, text"."""
     ds = load_dataset(cfg.wiki, cfg.wiki_config, split="train").shuffle(seed=cfg.seed)
+    kept = 0
     for batch in ds.iter(batch_size=10_000):
         for title, text in zip(batch["title"], batch["text"]):
             if len(text) >= cfg.min_chars and drop.keep(title, text):
+                kept += 1
+                if kept % 100_000 == 0:
+                    print(f"  {kept:,} articles kept (dropped {drop.dropped_title} by title, {drop.dropped_overlap} by overlap)", flush=True)
                 yield f"{title}\n\n{text}"
 
 

@@ -80,9 +80,12 @@ class GPTTests(unittest.TestCase):
         other = "A completely different paragraph about rivers, mountains and the weather in the northern part of the country, written without any shared run of words."
         refs = np.unique(prepare.ngram_hashes(prepare.words(ref), 13))
         self.assertGreater(len(refs), 0)
-        self.assertGreaterEqual(int(np.isin(prepare.ngram_hashes(prepare.words(copy), 13), refs).sum()), 3)
-        self.assertEqual(int(np.isin(prepare.ngram_hashes(prepare.words(other), 13), refs).sum()), 0)
-        self.assertEqual(len(prepare.ngram_hashes(["a", "b"], 13)), 0)  # shorter than one n-gram
+        drop = prepare.Decontaminator.__new__(prepare.Decontaminator)
+        drop.n, drop.ref = 13, refs
+        self.assertGreaterEqual(drop.overlap(copy), 3)
+        self.assertEqual(drop.overlap(other), 0)
+        self.assertEqual(drop.overlap("a b"), 0)  # shorter than one n-gram
+        self.assertEqual(drop.overlap(ref), len(refs))  # a reference's own n-grams, at the edge of the sorted array too
 
     def test_eval_keeps_completed_tasks_and_separates_models_and_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
