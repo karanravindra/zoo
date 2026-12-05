@@ -13,12 +13,12 @@ import torch.nn.functional as F
 import cli
 import data
 import pretrain
-from config import Config, EvalConfig, PrepareConfig
+from config import Config, EvalConfig
 import evals
 import synth
 from evals import Scorer, cbt_clean, cbt_items, copa_items, eval_identity, lama_items, run_eval, save_task, story_cloze_items, task_mc, winogrande_items
 from model import Llama, MoE
-from prepare import prepare_corpus
+import prepare
 
 from zoo.data.text import write_token_corpus
 
@@ -136,48 +136,63 @@ class GPTTests(unittest.TestCase):
             self.assertEqual(json.loads(latest.read_text())["tasks"], {"piqa": {"acc": 0.4}})
             self.assertTrue((root / "eval" / f"{key}.json").is_file())
 
-    def test_failed_corpus_build_leaves_no_current_pointer_and_can_be_retried(self):
-        def build(_train, _val, out, **_settings):
-            (out / "tokenizer.json").write_text("{}")
-            for split in ("train", "validation"):
-                directory = out / split
-                directory.mkdir()
-                (directory / "tokens.npy").touch()
-                (directory / "meta.json").write_text('{"length": 8}')
+    def test_truncated_bpe_is_the_tokenizer_that_training_at_that_size_makes(self):
+        text = "\n".join(f"the quick brown fox {i % 7} jumps over {i % 13} lazy dogs while a cat watches the {i % 5} birds" for i in range(400))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.txt"
+            path.write_text(text)
+            big = prepare.train_bpe([path], 420)
+            small = prepare.train_bpe([path], 300)
+            vocab, merges = prepare.truncate_bpe(*big, 300)
+            self.assertEqual(vocab, small[0])
+            self.assertEqual(merges, small[1])
+            with self.assertRaises(ValueError):
+                prepare.truncate_bpe(*big, 258)
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(data, "DATA_ROOT", Path(tmp)):
-            cfg = PrepareConfig()
-            root = data.corpus_root(cfg.dataset)
-            root.mkdir(parents=True)
-            (root / "tokenizer.json").write_text("{}")  # an incomplete legacy build
-            with patch("prepare.build_corpus", side_effect=RuntimeError("failed build")):
-                with self.assertRaisesRegex(RuntimeError, "failed build"):
-                    prepare_corpus(cfg)
-            self.assertEqual(data.corpus_dir(cfg.dataset), root)
-            with patch("prepare.build_corpus", side_effect=build):
-                prepare_corpus(cfg)
-            snapshot = data.corpus_dir(cfg.dataset)
-            self.assertNotEqual(snapshot, root)
-            cfg.force = True
-            with patch("prepare.build_corpus", side_effect=RuntimeError("failed rebuild")):
-                with self.assertRaisesRegex(RuntimeError, "failed rebuild"):
-                    prepare_corpus(cfg)
-            self.assertEqual(data.corpus_dir(cfg.dataset), snapshot)
-            pinned = Config(corpus_build=str(snapshot.relative_to(root)))
-            self.assertEqual(data.checkpoint_corpus(pinned), snapshot)
+    def test_mix_plan_has_the_weights_never_repeats_a_window_and_is_a_pure_function_of_the_seed(self):
+        plan = data.mix_plan([1000, 300], [0.5, 0.5], seed=3)
+        self.assertEqual(len(plan), 600)  # the 300-window source limits the epoch: 300 / 0.5
+        self.assertEqual(len(np.unique(plan)), len(plan))
+        self.assertEqual(int((plan < 1000).sum()), 300)
+        np.testing.assert_array_equal(plan, data.mix_plan([1000, 300], [0.5, 0.5], seed=3))
+        self.assertFalse(np.array_equal(plan, data.mix_plan([1000, 300], [0.5, 0.5], seed=4)))
+        one = data.mix_plan([50], [1.0], seed=0)
+        self.assertEqual(sorted(one.tolist()), list(range(50)))
 
-    def test_tokenizer_falls_back_to_the_current_build_when_the_pinned_one_is_missing(self):
+    def test_mix_windows_read_each_source_by_its_plan_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = {}
+            for name, offset in (("a", 0), ("b", 1000)):
+                root = Path(tmp) / name
+                write_token_corpus([np.arange(offset, offset + 41)], root, "train", 2000)
+                roots[name] = root
+            ds = data.MixWindows(roots, {"a": 0.5, "b": 0.5}, 8, seed=0)  # 5 windows each
+            self.assertEqual(len(ds), 10)
+            firsts = sorted(int(ds[i][0]) for i in range(len(ds)))
+            self.assertEqual(firsts, [0, 8, 16, 24, 32, 1000, 1008, 1016, 1024, 1032])
+            self.assertEqual(ds.shares(), {"a": 0.5, "b": 0.5})
+
+    def test_tokenizer_comes_from_the_set_and_falls_back_to_the_corpus_copy(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(data, "DATA_ROOT", Path(tmp)):
-            root = data.corpus_root("ds")
-            build = root / ".builds" / "here"
-            build.mkdir(parents=True)
-            (root / "current").symlink_to(build.relative_to(root))
-            (build / "tokenizer.json").write_text("{}")
+            cfg = Config(tokenizer="t", vocab_size=512, mix="a")
+            corpus = data.corpus_root(cfg)
+            corpus.mkdir(parents=True)
+            (corpus / "tokenizer.json").write_text("{}")
             seen = []
             with patch.object(data.gt, "Tokenizer", side_effect=seen.append):
-                data.load_tokenizer("ds", root=root / ".builds" / "gone")  # a build that only the training machine has
-                data.load_tokenizer("ds", root=build)
-            self.assertEqual([s.resolve() for s in seen], [(build / "tokenizer.json").resolve()] * 2)
+                data.load_tokenizer(cfg)  # the set is not on this machine
+                (data.tokenizer_dir("t")).mkdir(parents=True)
+                (data.tokenizer_dir("t") / "tokenizer-512.json").write_text("{}")
+                data.load_tokenizer(cfg)
+            self.assertEqual(seen, [corpus / "tokenizer.json", data.tokenizer_dir("t") / "tokenizer-512.json"])
+
+    def test_mix_weights_normalise_and_validation_sources_default_to_the_mix(self):
+        cfg = Config(mix="a=3,b=1")
+        self.assertEqual(cfg.mix_weights, {"a": 0.75, "b": 0.25})
+        self.assertEqual(cfg.val_names, ["a", "b"])
+        self.assertEqual(Config(mix="a", val_sources="a,c").val_names, ["a", "c"])
+        with self.assertRaises(ValueError):
+            Config(mix="a=0").mix_weights
 
     def test_repetition_penalty_divides_positive_and_multiplies_negative_logits_of_seen_tokens(self):
         model = Llama(Config(vocab_size=6, dim=16, head_dim=8, n_layers=1, block_size=8, eot_id=5)).eval()
@@ -308,23 +323,6 @@ class GPTTests(unittest.TestCase):
         self.assertEqual(len(third), n_new)  # the epoch Lightning counts is the whole corpus
         self.assertEqual(len(list(third)), n_new - 110)
         self.assertEqual(len(list(third)), n_new)  # the next epoch covers everything again
-
-    def test_resume_accepts_only_an_extension_of_the_checkpoints_corpus(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            tokens = np.arange(1000) % 50
-            for name, train in (("old", tokens[:600]), ("longer", tokens), ("changed", np.r_[tokens[:300], tokens[300:] + 1])):
-                root = tmp / name
-                root.mkdir()
-                (root / "tokenizer.json").write_text("{}")
-                write_token_corpus([train], root, "train", 64)
-                write_token_corpus([tokens[:100]], root, "validation", 64)
-            cli.check_prefix(tmp / "old", tmp / "longer")
-            cli.check_prefix(tmp / "old", tmp / "old")
-            with self.assertRaises(SystemExit):
-                cli.check_prefix(tmp / "old", tmp / "changed")
-            with self.assertRaises(SystemExit):
-                cli.check_prefix(tmp / "longer", tmp / "old")
 
     def test_cooldown_continues_a_constant_run_and_decays_linearly_to_the_floor(self):
         cfg = Config(vocab_size=8, dim=16, head_dim=8, n_layers=2, block_size=8, eot_id=0, lr=0.01, warmup=10, cooldown=40, min_lr_ratio=0.1)

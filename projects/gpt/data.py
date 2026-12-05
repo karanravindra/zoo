@@ -1,4 +1,4 @@
-"""GPT data: token-shard corpora from `prepare`, served as fixed-length windows."""
+"""GPT data: token-shard corpora from `prepare` (one per source), served as fixed-length windows, with a mix of sources drawn by weight."""
 
 from __future__ import annotations
 
@@ -23,37 +23,42 @@ IM_END = "<|im_end|>"
 SPECIALS = [EOT, IM_START, IM_END]  # ids 256, 257, 258
 
 
-def corpus_root(dataset: str) -> Path:
-    return DATA_ROOT / "gpt" / dataset
+def raw_root(source: str) -> Path:
+    return DATA_ROOT / "gpt" / "raw" / source
 
 
-def corpus_dir(dataset: str) -> Path:
-    return current_build(corpus_root(dataset))
+def raw_dir(source: str) -> Path:
+    return current_build(raw_root(source))
 
 
-def checkpoint_corpus(cfg: Config) -> Path:
-    root = corpus_root(cfg.dataset)
-    if cfg.corpus_build is not None:
-        return root / cfg.corpus_build
-    return root if (root / "tokenizer.json").is_file() else current_build(root)
+def tokenizer_dir(name: str) -> Path:
+    return DATA_ROOT / "gpt" / "tokenizers" / name
 
 
-def load_meta(dataset: str, split: str, *, root: Path | None = None) -> dict:
-    path = (root if root is not None else corpus_dir(dataset)) / split / "meta.json"
+def tokens_dir(tokenizer: str, vocab_size: int, source: str) -> Path:
+    """The encoded corpus of one source: tokenizer.json (a copy of the set's), train/ and validation/."""
+    return DATA_ROOT / "gpt" / "tokens" / f"{tokenizer}-{vocab_size}" / source
+
+
+def corpus_root(cfg: Config, source: str | None = None) -> Path:
+    """The encoded corpus of `source` (the first source of the mix by default) at the config's tokenizer and vocabulary."""
+    return tokens_dir(cfg.tokenizer, cfg.vocab_size, source or next(iter(cfg.mix_weights)))
+
+
+def load_meta(root: Path, split: str) -> dict:
+    path = root / split / "meta.json"
     if not path.exists():
-        raise SystemExit(f"{path} does not exist: run `uv run projects/gpt/cli.py prepare --dataset {dataset}` first")
+        source = root.name
+        raise SystemExit(f"{path} does not exist: run `uv run projects/gpt/cli.py download --source {source}`, `tokenizer` and `encode` first")
     return json.loads(path.read_text())
 
 
-def load_tokenizer(dataset: str, *, root: Path | None = None) -> gt.Tokenizer:
-    """The tokenizer of a corpus build. A checkpoint pins the build it trained on, which may exist only on the training
-    machine; builds of one dataset share a tokenizer (a resume requires it), so when `root` has none the dataset's
-    current build supplies it."""
-    path = (root if root is not None else corpus_dir(dataset)) / "tokenizer.json"
-    if not path.is_file() and root is not None:
-        fallback = corpus_dir(dataset) / "tokenizer.json"
-        print(f"warning: {path} does not exist: using the current build's tokenizer {fallback}", file=sys.stderr)
-        path = fallback
+def load_tokenizer(cfg: Config) -> gt.Tokenizer:
+    """The config's tokenizer: the set's own file, or the copy in the corpus when the set is not on this machine."""
+    path = tokenizer_dir(cfg.tokenizer) / f"tokenizer-{cfg.vocab_size}.json"
+    if not path.is_file():
+        path = corpus_root(cfg) / "tokenizer.json"
+        print(f"warning: {tokenizer_dir(cfg.tokenizer)} has no tokenizer-{cfg.vocab_size}.json: using {path}", file=sys.stderr)
     return gt.Tokenizer(path)
 
 
@@ -128,27 +133,68 @@ class PermSampler(Sampler):
         return iter(order.tolist())
 
 
+def mix_plan(lengths: list[int], weights: list[float], seed: int) -> np.ndarray:
+    """The windows of one epoch over a mix, as indices into the sources' windows laid end to end. Source `i` gets the share
+    `weights[i]` (they sum to 1) of the epoch, drawn as a seeded random subset of its windows, so no window repeats within an
+    epoch: the epoch is as long as the most limiting source allows, `min(length / weight)` windows. The plan is a pure function
+    of its arguments, so a resumed run rebuilds the same one."""
+    n = int(min(length / w for length, w in zip(lengths, weights)))
+    offsets = np.concatenate([[0], np.cumsum(lengths)])
+    parts = [offsets[i] + np.random.default_rng([seed, i]).permutation(length)[: int(n * w)] for i, (length, w) in enumerate(zip(lengths, weights))]
+    return np.concatenate(parts).astype(np.int64)
+
+
+class MixWindows(Dataset):
+    """The training windows of several encoded sources as one dataset: item `i` is window `plan[i]` of the sources laid end to end
+    (`mix_plan`). Shuffling is the sampler's job, so a batch is a random draw of the plan, about the mix's shares of each source."""
+
+    def __init__(self, roots: dict[str, Path], weights: dict[str, float], block_size: int, seed: int) -> None:
+        self.names = list(roots)
+        self.parts = [Windows(root / "train", block_size) for root in roots.values()]
+        lengths = [len(p) for p in self.parts]
+        self.offsets = np.concatenate([[0], np.cumsum(lengths)])
+        self.plan = mix_plan(lengths, [weights[n] for n in self.names], seed)
+        self.block_size = block_size
+
+    def __len__(self) -> int:
+        return len(self.plan)
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        g = int(self.plan[i])
+        k = int(np.searchsorted(self.offsets, g, side="right")) - 1
+        return self.parts[k][g - int(self.offsets[k])]
+
+    def shares(self) -> dict[str, float]:
+        """The fraction of the plan from each source (the mix's weights, up to rounding)."""
+        k = np.searchsorted(self.offsets, self.plan, side="right") - 1
+        return {n: float((k == i).mean()) for i, n in enumerate(self.names)}
+
+
 class GPTData(L.LightningDataModule):
-    def __init__(self, cfg: Config, root: Path | None = None, seen: np.ndarray | None = None):
+    def __init__(self, cfg: Config, seen: np.ndarray | None = None):
         super().__init__()
         self.cfg = cfg
-        self.seen = seen  # windows an earlier run consumed (a resumed run skips them)
-        self.root = root if root is not None else corpus_dir(cfg.dataset)
+        self.seen = seen  # windows (positions in the mix plan) an earlier run consumed (a resumed run skips them)
+        self.weights = cfg.mix_weights
+        self.roots = {s: corpus_root(cfg, s) for s in self.weights}
+        self.val_roots = {s: corpus_root(cfg, s) for s in cfg.val_names}
 
     def prepare_data(self) -> None:
-        load_meta(self.cfg.dataset, "train", root=self.root)  # fails with the command to run if `prepare` has not been
-        load_meta(self.cfg.dataset, "validation", root=self.root)
+        for root in self.roots.values():
+            load_meta(root, "train")  # fails with the commands to run if a source is not encoded
+        for root in self.val_roots.values():
+            load_meta(root, "validation")
 
     def setup(self, stage: str | None = None) -> None:
-        root, bs = self.root, self.cfg.block_size
-        self.train_ds = Windows(root / "train", bs)
-        val = Windows(root / "validation", bs)
-        self.val_ds = Subset(val, val_window_ids(len(val), bs, self.cfg.val_tokens))
+        bs = self.cfg.block_size
+        self.train_ds = MixWindows(self.roots, self.weights, bs, self.cfg.seed)
+        vals = [Windows(root / "validation", bs) for root in self.val_roots.values()]
+        self.val_ds = [Subset(v, val_window_ids(len(v), bs, self.cfg.val_tokens)) for v in vals]
 
     def train_dataloader(self) -> DataLoader:
         n = self.cfg.num_workers
         return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
 
-    def val_dataloader(self) -> DataLoader:
+    def val_dataloader(self) -> list[DataLoader]:
         n = min(2, self.cfg.num_workers)
-        return DataLoader(self.val_ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=True)
+        return [DataLoader(ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=True) for ds in self.val_ds]

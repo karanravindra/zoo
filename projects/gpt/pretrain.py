@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from config import Config
 from cut_cross_entropy import linear_cross_entropy
-from data import checkpoint_corpus, load_tokenizer
+from data import load_tokenizer
 from lightning.pytorch.loggers import WandbLogger
 from model import Llama
 
@@ -30,6 +30,8 @@ class LitGPT(L.LightningModule):
         self.prev_stages: list[dict] = []  # the data order of the run this one continues (set by cli.py with --resume)
         self.n_windows = 0  # training windows of the corpus (set by cli.py)
         self.loss_impl = "torch"
+        self.val_names = self.cfg.val_names
+        self.val_sums: dict[str, list[float]] = {}  # per validation source: summed loss and window count of the running validation
 
     def setup(self, stage: str) -> None:
         on_cuda_bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
@@ -90,23 +92,45 @@ class LitGPT(L.LightningModule):
         self.log("train/flops", self.tokens_seen * self.cfg.train_flops_per_token, on_step=True, on_epoch=False)
         return total
 
-    def validation_step(self, window: torch.Tensor, batch_idx: int) -> None:
-        if self.cfg.val_by_pos:  # the same mean as lm_loss, plus the mean over each range of positions
+    def validation_step(self, window: torch.Tensor, batch_idx: int, dataloader_idx: int = 0) -> None:
+        name = self.val_names[dataloader_idx]
+        if self.cfg.val_by_pos:  # the same mean as lm_loss, plus the mean over each range of positions (of the first source only: the keys carry no source)
             per_token = self.token_losses(window)
             loss = per_token.mean()
-            for a, b in self.position_buckets():
-                self.log(f"val/loss_pos_{a}_{b}", per_token[:, a:b].mean(), on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True)
+            if dataloader_idx == 0:
+                for a, b in self.position_buckets():
+                    self.log(f"val/loss_pos_{a}_{b}", per_token[:, a:b].mean(), on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True, add_dataloader_idx=False)
         else:
             loss = self.lm_loss(window)
-        self.log("val/loss", loss, on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True)
-        if self.cfg.tokens_per_byte:
-            bpb = bits_per_byte(loss, self.cfg.tokens_per_byte, 1)  # tokens per byte, so one byte's worth of tokens
-            self.log("val/bpb", bpb, on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True)
+        self.log(f"val/loss/{name}", loss, on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True, add_dataloader_idx=False)
+        tpb = self.cfg.tokens_per_byte.get(name)
+        if tpb:
+            self.log(f"val/bpb/{name}", bits_per_byte(loss, tpb, 1), on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True, add_dataloader_idx=False)  # tokens per byte, so one byte's worth of tokens
+        sums = self.val_sums.setdefault(name, [0.0, 0.0])
+        sums[0] += float(loss) * len(window)
+        sums[1] += len(window)
 
     def on_validation_epoch_end(self) -> None:
-        """Logs the running totals with the validation metrics, so W&B has `val/loss` and its x-axis in one row (a
-        validation step is not a multiple of `log_every`, so the `train/` totals are never logged with it), then a text sample."""
+        """Logs `val/loss` and `val/bpb` (the means over the validation sources, weighted by the mix: a source that is not in it counts for nothing,
+        and with one source they are that source's), `val/bpb_mean` (the plain mean, the same texts weigh the same in every mix) and the running totals
+        with them, so W&B has `val/loss` and its x-axis in one row (a validation step is not a multiple of `log_every`, so the `train/` totals are never
+        logged with it), then a text sample."""
         cfg = self.cfg
+        mean = {}
+        for n in self.val_names:  # the same order on every device: the sums are added up over them
+            if n in self.val_sums:
+                total_n = self.trainer.strategy.reduce(torch.tensor(self.val_sums[n], device=self.device, dtype=torch.float64), reduce_op="sum")
+                mean[n] = float(total_n[0] / total_n[1])
+        self.val_sums = {}
+        if mean:
+            w = {n: cfg.mix_weights.get(n, 0.0) for n in mean}
+            w = w if sum(w.values()) > 0 else {n: 1.0 for n in mean}
+            total = sum(w.values())
+            self.log("val/loss", sum(mean[n] * w[n] for n in mean) / total)
+            bpb = {n: float(bits_per_byte(mean[n], cfg.tokens_per_byte[n], 1)) for n in mean if cfg.tokens_per_byte.get(n)}
+            if bpb:
+                self.log("val/bpb", sum(bpb[n] * w[n] for n in bpb) / sum(w[n] for n in bpb))
+                self.log("val/bpb_mean", sum(bpb.values()) / len(bpb))
         self.log("val/tokens_seen", float(self.tokens_seen))
         self.log("val/flops", self.tokens_seen * cfg.train_flops_per_token)
         if self.trainer.sanity_checking or not cfg.sample_tokens or not self.trainer.is_global_zero:
@@ -114,7 +138,7 @@ class LitGPT(L.LightningModule):
         loggers = [lg for lg in self.trainer.loggers if isinstance(lg, WandbLogger)]
         if not loggers:
             return
-        tok = load_tokenizer(cfg.dataset, root=checkpoint_corpus(cfg))
+        tok = load_tokenizer(cfg)
         text = cfg.sample_prompt
         prompt = torch.tensor([[int(t) for t in tok.encode(text)]], device=self.device)
         g = torch.Generator(device=self.device).manual_seed(1234)  # the same seed at every validation, so samples are comparable

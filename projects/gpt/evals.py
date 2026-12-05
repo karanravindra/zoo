@@ -39,12 +39,13 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
 
+import gigatoken as gt
 import numpy as np
+import synth
 import torch
 import torch.nn.functional as F
-import synth
-from config import ALL_TASKS, TASKS_BY_CORPUS, EvalConfig, PrepareEvalsConfig
-from data import SPECIALS, checkpoint_corpus, corpus_dir, corpus_root, load_meta, load_tokenizer, val_window_ids
+from config import ALL_TASKS, EvalConfig, PrepareEvalsConfig
+from data import SPECIALS, corpus_root, load_meta, load_tokenizer, raw_dir, tokens_dir, val_window_ids
 from filelock import FileLock
 from pretrain import LitGPT
 from tqdm import tqdm
@@ -152,7 +153,7 @@ def domain_group(netloc: str) -> str:
 
 def prepare_evals(cfg: PrepareEvalsConfig) -> None:
     from datasets import load_dataset
-    from prepare import SOURCES
+    from prepare import SOURCES, load_raw_meta
 
     for task in HUB_FILES:
         print(f"{task}: {', '.join(map(str, hub_files(task, download=True)))}")
@@ -161,21 +162,23 @@ def prepare_evals(cfg: PrepareEvalsConfig) -> None:
         print(f"{task}: {len(ds):,} items")
     n = sum(len(hf_dataset("blimp", name)) for name in BLIMP)
     print(f"blimp: {n:,} pairs in {len(BLIMP)} paradigms")
-    if not cfg.dataset:
+    if not cfg.source:
         return
 
-    # The validation documents of a corpus whose val split was held out of the training stream: the first `val_docs`
-    # documents of it, filtered as `prepare` filters them. Their order is the order of the end-of-text delimiters in
-    # validation/shard_*.npy, and their number of documents and bytes must equal what `prepare` recorded.
-    root = corpus_dir(cfg.dataset)
-    source, meta = SOURCES[cfg.dataset], load_meta(cfg.dataset, "validation", root=root)
-    if source.val_split is not None:
-        print(f"{cfg.dataset}: its validation split is a split of the source, which has no URLs to slice by")
+    # The validation documents of a source whose val split was held out of the training stream: the first `val_docs`
+    # documents of it, filtered as `download` filters them. Their order is the order of the end-of-text delimiters in
+    # the encoded validation shards, and their number of documents and bytes must equal what `download` recorded.
+    source = SOURCES[cfg.source]
+    meta = load_raw_meta(cfg.source)["validation"]
+    if source.val_split is not None or source.render is not None:
+        print(f"{cfg.source}: its validation documents are not the first of a plain text stream, so there are no URLs to slice by")
         return
     docs: dict[str, list] = {"domain": [], "score": [], "int_score": [], "bytes": []}
-    stream = load_dataset(source.hub, source.name, split="train", streaming=True)
+    stream = load_dataset(source.hub, source.name, split=source.split, streaming=True)
     for row in tqdm(stream, total=source.val_docs, desc="validation documents", disable=None):
         text = row[source.text]
+        if len(text) < source.min_chars:
+            continue
         for s in SPECIALS:
             text = text.replace(s, "")
         if not text.strip():
@@ -186,9 +189,9 @@ def prepare_evals(cfg: PrepareEvalsConfig) -> None:
         docs["bytes"].append(len(text.encode("utf-8")))
         if len(docs["bytes"]) == source.val_docs:
             break
-    if len(docs["bytes"]) != meta["num_docs"] or sum(docs["bytes"]) != meta["num_bytes"]:
-        raise SystemExit(f"the first {source.val_docs} documents of {source.hub} are not the corpus's validation split: {len(docs['bytes'])} documents, {sum(docs['bytes']):,} bytes against {meta['num_docs']} and {meta['num_bytes']:,}")
-    path = root / "validation" / "docs.json"
+    if len(docs["bytes"]) != meta["docs"] or sum(docs["bytes"]) != meta["bytes"]:
+        raise SystemExit(f"the first {source.val_docs} documents of {source.hub} are not the source's validation split: {len(docs['bytes'])} documents, {sum(docs['bytes']):,} bytes against {meta['docs']} and {meta['bytes']:,}")
+    path = raw_dir(cfg.source) / "validation" / "docs.json"
     write_json(path, docs)
     groups = defaultdict(int)
     for d in docs["domain"]:
@@ -204,10 +207,11 @@ class Scorer:
 
     def __init__(self, module, batch_tokens: int) -> None:
         self.net, self.cfg = module.net.eval(), module.cfg
-        self.dataset = self.cfg.dataset
+        self.source = next(iter(self.cfg.mix_weights))  # the corpus of the first source of the mix is the one `val` and the synthetic sets read
+        self.root = self.corpus = corpus_root(self.cfg)
+        self.dataset = f"{self.cfg.tokenizer}-{self.cfg.vocab_size}/{self.source}"
         self.buckets = module.position_buckets()
-        self.root = checkpoint_corpus(self.cfg)
-        self.tok = load_tokenizer(self.cfg.dataset, root=self.root)
+        self.tok = load_tokenizer(self.cfg)
         self.device = next(module.net.parameters()).device
         self.bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
         self.eot, self.bs, self.batch_tokens = self.cfg.eot_id, self.cfg.block_size, batch_tokens
@@ -395,7 +399,7 @@ class HFScorer(Scorer):
     a 50k-token vocabulary and ours with 4k are scored on the same bytes. The validation set is our corpus's validation
     split decoded back to text (lossless: its bytes match the corpus metadata) and re-tokenized."""
 
-    def __init__(self, model_id: str, batch_tokens: int, block: int, dataset: str) -> None:
+    def __init__(self, model_id: str, batch_tokens: int, block: int, corpus: Path) -> None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.model_id = model_id
@@ -411,8 +415,10 @@ class HFScorer(Scorer):
         self.rows = max(256, (1 << 26) // head.weight.shape[0])
         edges = [0] + [e for e in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192) if e < self.bs] + [self.bs]
         self.buckets = list(zip(edges[:-1], edges[1:]))
-        self.dataset = dataset
-        self.root = None  # no corpus: synth_set's tokenizer check does not apply
+        self.corpus = corpus  # the encoded corpus whose validation text and synthetic sets this model is scored on
+        self.dataset = f"{corpus.parent.name}/{corpus.name}"
+        self.source = corpus.name
+        self.root = None  # no tokenizer of ours: synth_set's tokenizer check does not apply
         self.n_params = sum(p.numel() for p in self.model.parameters())
 
     def encode(self, text: str) -> list[int]:
@@ -425,10 +431,10 @@ class HFScorer(Scorer):
 
 def task_val_hf(sc: HFScorer, cfg: EvalConfig) -> dict:
     """Our corpus's validation split as text (documents split at the end-of-text), scored by an HF model."""
-    root = corpus_dir(sc.dataset)
-    meta = load_meta(sc.dataset, "validation", root=root)
+    root = sc.corpus
+    meta = load_meta(root, "validation")
     tokens = np.asarray(Shards(root / "validation", meta=meta)[0 : meta["length"]])
-    tok = load_tokenizer(sc.dataset, root=root)
+    tok = gt.Tokenizer(root / "tokenizer.json")
     ends = np.flatnonzero(tokens == meta["eot_id"])
     docs = [tok.decode([int(t) for t in d[:-1]]).decode("utf-8") for d in np.split(tokens, ends + 1)[:-1]]
     if sum(len(d.encode("utf-8")) for d in docs) != meta["num_bytes"]:
@@ -439,8 +445,7 @@ def task_val_hf(sc: HFScorer, cfg: EvalConfig) -> dict:
 
 
 def task_val(sc: Scorer, cfg: EvalConfig) -> dict:
-    dataset = sc.cfg.dataset
-    meta = load_meta(dataset, "validation", root=sc.root)
+    meta = load_meta(sc.root, "validation")
     tokens = np.asarray(Shards(sc.root / "validation", meta=meta)[0 : meta["length"]])
     if cfg.limit_tokens:
         tokens = tokens[: cfg.limit_tokens + 1]
@@ -448,7 +453,7 @@ def task_val(sc: Scorer, cfg: EvalConfig) -> dict:
     report = stream_report(sc, nll, hit, meta["length"] / meta["num_bytes"])
     if not cfg.limit_tokens:  # the windows that training's val/loss averages: the check that this is the same measurement
         report["loss_2m"] = float(nll.reshape(-1, sc.bs)[val_window_ids(len(nll) // sc.bs, sc.bs, sc.cfg.val_tokens)].mean())
-    docs_path = sc.root / "validation" / "docs.json"
+    docs_path = raw_dir(sc.source) / "validation" / "docs.json"
     report["slices"] = slice_report(nll, hit, tokens, sc.eot, json.loads(docs_path.read_text()) if docs_path.exists() else None)
     return report
 
@@ -697,7 +702,7 @@ def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
 def synth_set(sc: Scorer, task: str, cfg: EvalConfig) -> tuple[list[dict], str]:
     """The items of one synthetic set (the first `limit` of them: the sets are shuffled), checked against the manifest. The
     sets hold token ids and were built with one tokenizer, so the tokenizer this scorer uses must be that one."""
-    root = cfg.synth or corpus_root(sc.dataset) / "synthetic"
+    root = cfg.synth or sc.corpus / "synthetic"
     items, digest = synth.read(root, task, "uv run projects/gpt/cli.py synth")
     built_with = json.loads((root / "manifest.json").read_text())["tokenizer_sha256"]
     if (path := tokenizer_file(sc)) is not None and hashlib.sha256(path.read_bytes()).hexdigest() != built_with:
@@ -708,12 +713,8 @@ def synth_set(sc: Scorer, task: str, cfg: EvalConfig) -> tuple[list[dict], str]:
 
 
 def tokenizer_file(sc: Scorer) -> Path | None:
-    """The tokenizer file that `Scorer` loaded (its pinned build, or the current build's when that is missing); None for a
-    scorer with no corpus, such as the Hugging Face baseline."""
-    if sc.root is None:
-        return None
-    path = sc.root / "tokenizer.json"
-    return path if path.is_file() else corpus_dir(sc.dataset) / "tokenizer.json"
+    """The tokenizer file of the scorer's corpus; None for a scorer with a tokenizer of its own, such as a Hugging Face model."""
+    return None if sc.root is None else sc.root / "tokenizer.json"
 
 
 def task_synth_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
@@ -930,14 +931,14 @@ def log_hf_wandb(run_dir: Path, info: dict, results: dict) -> None:
 HF_SKIP = ("synth_copy", "synth_loop")  # token ids of our tokenizer: not what a Hugging Face model reads
 
 
-def hf_tasks(cfg: EvalConfig, dataset: str) -> tuple[str, ...]:
+def hf_tasks(cfg: EvalConfig, corpus: Path) -> tuple[str, ...]:
     """The tasks of an `--hf` run: the suite without the sets of our token ids, and without the synthetic sets when they are not built (as `eval`)."""
     if bad := [t for t in cfg.tasks if t in HF_SKIP]:
         raise SystemExit(f"{', '.join(bad)} hold our tokenizer's token ids: leave them out for a Hugging Face model")
     if cfg.tasks:
         return cfg.tasks
     tasks = [t for t in ALL_TASKS if t not in HF_SKIP]
-    if not ((cfg.synth or corpus_root(dataset) / "synthetic") / "manifest.json").is_file():
+    if not ((cfg.synth or corpus / "synthetic") / "manifest.json").is_file():
         print("no synthetic sets for this corpus (`cli.py synth` builds them): skipping the synth_* tasks")
         tasks = [t for t in tasks if not t.startswith("synth")]
     return tuple(tasks)
@@ -949,14 +950,14 @@ def run_hf(cfg: EvalConfig) -> None:
     from zoo.paths import runs_root
 
     for model_id in cfg.hf:
-        sc = HFScorer(model_id, cfg.batch_tokens, cfg.hf_block, "fineweb-edu-4k")
+        sc = HFScorer(model_id, cfg.batch_tokens, cfg.hf_block, tokens_dir(cfg.hf_tokenizer, cfg.hf_vocab, cfg.hf_source))
         revision = model_info(model_id).sha
         settings = {"limit": cfg.limit, "limit_tokens": cfg.limit_tokens, "pg19_chars": cfg.pg19_chars, "batch_tokens": cfg.batch_tokens, "block": sc.bs}
         key = hashlib.sha256(json.dumps([model_id, revision, settings], sort_keys=True).encode()).hexdigest()
         run_dir = runs_root("gpt") / "hf" / model_id.replace("/", "__")
         run_dir.mkdir(parents=True, exist_ok=True)
         info = {"model": model_id, "revision": revision, "settings": settings, "n_params": sc.n_params, "dataset": sc.dataset}
-        tasks = hf_tasks(cfg, sc.dataset)
+        tasks = hf_tasks(cfg, sc.corpus)
         print(f"{model_id}: {sc.n_params / 1e6:.1f}M parameters, window {sc.bs}, eos id {sc.eot}; tasks {', '.join(tasks)}")
         latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
         results = {}
@@ -990,17 +991,17 @@ def run_eval(cfg: EvalConfig) -> None:
         ):
             raise RuntimeError(f"{path} changed while loading; evaluate a stable checkpoint")
         mc = module.cfg
-        tasks = cfg.tasks or TASKS_BY_CORPUS.get(mc.dataset, ALL_TASKS)
-        if not cfg.tasks and not ((cfg.synth or corpus_root(mc.dataset) / "synthetic") / "manifest.json").is_file():
+        tasks = cfg.tasks or ALL_TASKS
+        if not cfg.tasks and not ((cfg.synth or corpus_root(mc) / "synthetic") / "manifest.json").is_file():
             print("no synthetic sets for this corpus (`cli.py synth` builds them): skipping the synth_* tasks")
             tasks = [t for t in tasks if not t.startswith("synth")]
         run_dir = path.parent.parent if path.parent.name == "checkpoints" else path.parent
-        print(f"{run_dir.name}: {mc.n_layers} layers x {mc.dim}, {mc.n_params / 1e6:.2f}M parameters ({mc.n_params_body / 1e6:.2f}M outside the embedding), {module.tokens_seen:,} tokens, {mc.dataset}; tasks {', '.join(tasks)}")
+        print(f"{run_dir.name}: {mc.n_layers} layers x {mc.dim}, {mc.n_params / 1e6:.2f}M parameters ({mc.n_params_body / 1e6:.2f}M outside the embedding), {module.tokens_seen:,} tokens, {mc.tokenizer}-{mc.vocab_size} on {mc.mix}; tasks {', '.join(tasks)}")
         sc = Scorer(module, cfg.batch_tokens)
         if cfg.compile:
             sc.enable_compile()
         info = {
-            **provenance, "ckpt": str(path), "dataset": mc.dataset, "n_params": mc.n_params,
+            **provenance, "ckpt": str(path), "tokenizer": mc.tokenizer, "vocab_size": mc.vocab_size, "mix": mc.mix, "n_params": mc.n_params,
             "n_params_body": mc.n_params_body, "tokens_seen": module.tokens_seen,
             "flops": module.tokens_seen * mc.train_flops_per_token,
         }

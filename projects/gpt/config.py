@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -13,21 +13,32 @@ from zoo.training import RunConfig
 Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada", "copa", "winogrande", "story_cloze", "cbt_cn", "cbt_ne", "lama", "synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
 QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "blimp", "hellaswag", "piqa", "sciq")  # what `eval --quick` scores: the tasks that move for a 100M model
-TASKS_BY_CORPUS = {"tinystories": ("val", "blimp")}  # the default tasks of a corpus; any other gets them all (the knowledge sets mean nothing to a model of 4,096-token children's stories)
 LR_REF_DIM = 256  # the width that `lr` is the peak for when `lr_width_exp` is set
 VAL_ALIGN = 64  # the validation set is a multiple of this many windows, so every micro-batch size up to it divides it
+
+
+def parse_weights(spec: str) -> dict[str, float]:
+    """"a=0.6,b=0.4" -> {"a": 0.6, "b": 0.4}; a bare name has weight 1."""
+    out: dict[str, float] = {}
+    for part in filter(None, (p.strip() for p in spec.split(","))):
+        name, _, w = part.partition("=")
+        out[name] = float(w) if w else 1.0
+        if out[name] <= 0:
+            raise ValueError(f"the weight of {name} must be positive, not {out[name]}")
+    return out
 
 
 @dataclass
 class Config(RunConfig):
     """Pretraining. The model fields rebuild the network from a checkpoint, so later stages reuse this class."""
 
-    dataset: str = "fineweb-edu"  # a corpus written by `prepare` (see SOURCES in prepare.py)
-    corpus_build: str | None = None  # train on this build of the corpus (a path relative to the dataset root, e.g. .builds/tmp1t0hnt13) instead of the current one; pretrain records the one it used
+    tokenizer: str = "base"  # a tokenizer set written by `tokenizer` (<data>/gpt/tokenizers/<name>)
+    mix: str = "fineweb-edu=1"  # the training sources and their weights, e.g. fineweb-edu=0.6,wiki=0.1,code=0.1,math=0.1,books=0.1 (each downloaded, and encoded at this tokenizer and vocab_size); the weights are shares of the windows in a batch
+    val_sources: str = ""  # sources whose validation split is scored (val/loss/<source>, val/bpb/<source>); "" = the mix's own. Name the same ones in every run of a mix sweep, so the runs are scored on the same texts
     # model (about 5.9M parameters with the defaults)
-    vocab_size: int = 4096  # set from the corpus by cli.py
+    vocab_size: int = 4096  # the tokenizer's size: one of the sizes `tokenizer` wrote
     eot_id: int = 256  # end-of-text id, set from the corpus by cli.py
-    tokens_per_byte: float = 0.0  # of the validation split, set from the corpus by cli.py; turns the loss into bits per byte
+    tokens_per_byte: dict[str, float] = field(default_factory=dict)  # of each validation source, set from the corpus by cli.py; turns the loss into bits per byte
     dim: int = 256  # width
     n_layers: int = 6
     aspect: int = 0  # > 0: dim = aspect * n_layers (overrides dim), so n_layers alone sizes the model: a ladder for scaling-law sweeps
@@ -95,6 +106,19 @@ class Config(RunConfig):
             raise ValueError("set max_flops or tokens_per_param, not both: each decides max_steps")
         if self.micro_tokens:
             self.batch_size = max(min(self.micro_tokens, self.global_batch // self.devices) // self.block_size, 1)
+
+    @property
+    def mix_weights(self) -> dict[str, float]:
+        """The `mix` sources with weights that sum to 1."""
+        w = parse_weights(self.mix)
+        if not w:
+            raise ValueError("--mix is empty")
+        return {k: v / sum(w.values()) for k, v in w.items()}
+
+    @property
+    def val_names(self) -> list[str]:
+        """The sources whose validation split is scored."""
+        return list(parse_weights(self.val_sources) or self.mix_weights)
 
     @property
     def window_layers(self) -> frozenset[int]:
@@ -205,43 +229,46 @@ class Config(RunConfig):
 
 
 @dataclass
-class PrepareConfig:
-    """Download a corpus, train its tokenizer and write the token shards, so `pretrain` starts straight away."""
+class DownloadConfig:
+    """Download one source's raw text into <data>/gpt/raw/<source>: enough for `tokens` tokens at a 4,096 vocabulary (a larger vocabulary makes fewer tokens of the same text), plus a fixed validation set."""
 
-    dataset: str = "fineweb-edu"  # a key of SOURCES in prepare.py
-    vocab_size: int | None = None  # BPE vocabulary size, special tokens included (default: the dataset's)
-    vocab_docs: int = 300_000  # training documents used to learn the BPE merges
-    max_docs: int = 0  # keep only this many training documents (0 = all)
-    max_tokens: int = 0  # stop reading documents once the training split is about this many tokens, e.g. 1_000_000_000 (0 = all; with --max-docs, whichever comes first)
-    shard_mb: int = 256  # megabytes of text per temporary text shard (bounds RAM while encoding)
-    shard_tokens: int = 1 << 28  # tokens per token shard on disk
-    force: bool = False  # rebuild even if the corpus exists
+    source: str = "fineweb-edu"  # a key of SOURCES in prepare.py
+    tokens: int = 500_000_000  # training tokens at vocab 4096 (the text is the same for every vocabulary)
+    sample_mb: int = 16  # megabytes of the first documents the throwaway 4,096 BPE (the tokens per byte of the source) is trained on
+    slack: float = 1.08  # extra text over the estimate, since the rate is measured on the sample the BPE was trained on
+    shard_mb: int = 256  # megabytes of text per file
+    seed: int = 0  # the shuffle of a source stored in sorted order (wiki)
+    force: bool = False  # download again even if the source exists
 
 
 @dataclass
-class MixConfig:
-    """Write a corpus that is a prepared one plus English Wikipedia: the base's tokenizer, validation split and first `base_tokens` training tokens, then `wiki_tokens` of Wikipedia (a random sample of its articles, those of WikiText-103's validation and test sets left out). The training windows are drawn in a random order over the whole corpus, so each batch is about wiki_tokens / (base_tokens + wiki_tokens) Wikipedia."""
+class TokenizerConfig:
+    """Train one BPE of the largest size on a byte-balanced sample of the downloaded sources, and write every size as its prefix (<data>/gpt/tokenizers/<name>/tokenizer-<V>.json, with each source's tokens per byte on its validation documents)."""
 
-    dataset: str = "fineweb-edu-wiki-4k"  # name of the new corpus (a folder under <data>/gpt/)
-    base: str = "fineweb-edu-4k"  # the prepared corpus to start from
-    base_build: str = ""  # its build to read, e.g. .builds/tmp7jiof76x ("" = the current one)
-    base_tokens: int = 4_320_000_000  # training tokens taken from the base (cut after a document)
-    wiki_tokens: int = 1_080_000_000  # Wikipedia tokens appended (cut after an article)
-    wiki: str = "wikimedia/wikipedia"  # Hub dataset of the articles
-    wiki_config: str = "20231101.en"
-    min_chars: int = 1000  # articles shorter than this (stubs, disambiguation pages) are skipped
-    ngram: int = 13  # an article is dropped for sharing this many consecutive words with WikiText-103's validation or test text, or for having the title of one of its articles
-    max_overlap: int = 3  # ... when it shares at least this many such n-grams
-    seed: int = 0  # the sample of articles
-    shard_mb: int = 256  # megabytes of text per temporary text shard
+    name: str = "base"  # the tokenizer set; `pretrain --tokenizer` names it
+    sources: str = "fineweb-edu=1,wiki=1,code=1,math=1,books=1,chat=1"  # the sample's sources and their shares of its bytes
+    sizes: tuple[int, ...] = (4096, 8192, 16384, 24576, 32768)  # vocabulary sizes, special tokens included
+    sample_mb: int = 1200  # megabytes of text the BPE is trained on
+    shard_mb: int = 256  # megabytes of text per sample file
+    force: bool = False  # train again even if the set exists
+
+
+@dataclass
+class EncodeConfig:
+    """Encode downloaded sources with a tokenizer set into token shards (<data>/gpt/tokens/<tokenizer>-<V>/<source>)."""
+
+    tokenizer: str = "base"
+    vocab: tuple[int, ...] = ()  # the sizes to encode (() = every size of the set)
+    sources: tuple[str, ...] = ()  # (() = every downloaded source)
     shard_tokens: int = 1 << 28  # tokens per token shard on disk
+    force: bool = False  # encode again even if a source is already encoded
 
 
 @dataclass
 class PrepareEvalsConfig:
     """Download the evaluation sets (the ones already in the HF cache are skipped) and save the validation documents' metadata, so `eval` runs from local files."""
 
-    dataset: str = "fineweb-edu"  # the corpus whose validation documents get their URL and edu score saved (validation/docs.json), for the per-slice losses; "" = skip
+    source: str = "fineweb-edu"  # the source whose validation documents get their URL and edu score saved (raw/<source>/validation/docs.json), for the per-slice losses; "" = skip
 
 
 @dataclass
@@ -250,13 +277,16 @@ class EvalConfig:
 
     ckpts: Positional[tuple[Path, ...]] = ()  # checkpoints, or run directories (their checkpoints/last.ckpt)
     hf: tuple[str, ...] = ()  # Hugging Face causal LMs to score on the same suite, e.g. HuggingFaceTB/SmolLM2-135M openai-community/gpt2: the same texts in bits per byte, whatever the tokenizer; saved in <runs>/gpt/hf/<model>/ and, as a full evaluation, logged to W&B as one run per model in the group hf-reference
+    hf_tokenizer: str = "base"  # the encoded corpus whose validation text and synthetic sets the --hf models are scored on: this tokenizer set,
+    hf_vocab: int = 4096  # ... at this size,
+    hf_source: str = "fineweb-edu"  # ... of this source
     hf_block: int = 2048  # context window the --hf models are scored with (capped at the model's own)
     tasks: tuple[Task, ...] = ()  # () = every task, or val and blimp for a TinyStories model; val = the corpus's own validation split, sliced
     limit: int = 0  # > 0: only this many items per task (per paradigm for blimp), for a quick check
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
-    synth: Path | None = None  # the directory of the synthetic sets for the synth_* tasks (`cli.py synth` writes them; default <data>/gpt/<dataset>/synthetic)
+    synth: Path | None = None  # the directory of the synthetic sets for the synth_* tasks (`cli.py synth` writes them; default <data>/gpt/tokens/<tokenizer>-<V>/<source>/synthetic)
     wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<task>/<metric>, for a full evaluation only (WANDB_MODE=offline when unreachable)
     compile: bool = False  # compile the network for the scoring (kernel fusion, and the fused FlexAttention instead of its unfused eager version); passes are padded to a few widths so that it compiles a handful of times. Results agree with the eager ones to float rounding. Not for --hf
     quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, blimp, hellaswag, piqa, sciq (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
@@ -272,12 +302,14 @@ class EvalConfig:
 class SynthConfig:
     """Build the synthetic evaluation sets (`synth.py`) from the validation split: JSONL files, shuffled, with a manifest of their SHA-256s. Prints the first items of each set, to read them."""
 
-    dataset: str = "fineweb-edu-4k"  # the corpus whose validation split supplies the filler, passages and prompts
+    tokenizer: str = "base"
+    vocab_size: int = 4096
+    source: str = "fineweb-edu"  # the encoded source whose validation split supplies the filler, passages and prompts
     n: int = 500  # items in each of kv, copy and repetition; lambada gets n / 4 per distance bucket (the fact and loop sets have fixed sizes)
     seed: int = 0
     block_size: int = 2048  # the context window the items must fit: a model with a shorter window skips the longer ones, and reports how many
     show: int = 5  # items of each set to print
-    out: Path | None = None  # the directory of the sets (default <data>/gpt/<dataset>/synthetic)
+    out: Path | None = None  # the directory of the sets (default <data>/gpt/tokens/<tokenizer>-<V>/<source>/synthetic)
 
 
 @dataclass

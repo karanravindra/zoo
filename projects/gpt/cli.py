@@ -1,14 +1,15 @@
 """GPT: a Llama-style language model, pretrained on a token corpus.
 
-  uv run projects/gpt/cli.py prepare [--dataset fineweb-edu]   download, train the tokenizer, write token shards
-  uv run projects/gpt/cli.py mix [flags]                       a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
-  uv run projects/gpt/cli.py pretrain [flags]                  pretrain on the prepared corpus
+  uv run projects/gpt/cli.py download --source <name>          raw text of one source (fineweb-edu, wiki, code, math, books, chat), enough for 500M tokens at vocab 4096
+  uv run projects/gpt/cli.py tokenizer [--name base]           one BPE of 32,768 on a byte-balanced sample of the sources, and its 4,096 ... 24,576 prefixes
+  uv run projects/gpt/cli.py encode [--tokenizer base]         encode the sources with every size of a tokenizer set into token shards
+  uv run projects/gpt/cli.py pretrain [flags]                  pretrain on a mix of the encoded sources (--tokenizer, --vocab-size, --mix a=0.6,b=0.4)
   uv run projects/gpt/cli.py describe [model flags]            print torch's environment and a model's summary: no corpus, no training
   uv run projects/gpt/cli.py sample --ckpt <checkpoint> [flags]  continue a prompt
-  uv run projects/gpt/cli.py prepare-evals [--dataset ...]     download the evaluation sets, save the validation documents' metadata
+  uv run projects/gpt/cli.py prepare-evals [--source ...]      download the evaluation sets, save the validation documents' metadata
   uv run projects/gpt/cli.py eval <run dir or checkpoint>...   score checkpoints: loss sets, grammar, zero-shot multiple choice; writes eval.json
   uv run projects/gpt/cli.py baseline --synth DIR [--model gpt2] [--limit N]  score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the text tasks, for comparison
-  uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from the validation split, print a few items of each
+  uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from a source's validation split, print a few items of each
 
 `<command> --help` lists a command's flags. Later stages (sft, dpo, grpo) will be one command each, taking the
 previous stage's checkpoint (`--base-ckpt`, `--sft-ckpt`). A run is a W&B run in the `gpt` project (group `pretrain`),
@@ -16,17 +17,18 @@ with local files in `<runs>/gpt/<run id>/`: `checkpoints/` (the best by val/loss
 `csv/metrics.csv`.
 """
 
+import os
+import sys
 from dataclasses import asdict
-from pathlib import Path
 from typing import Annotated
 
 import numpy as np
 import torch
 import tyro
-from config import BaselineConfig, Config, DescribeConfig, EvalConfig, MixConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, SynthConfig
-from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
+from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, PrepareEvalsConfig, SampleConfig, SynthConfig, TokenizerConfig
+from data import GPTData, consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
-from prepare import mix_corpus, prepare_corpus
+from prepare import download_source, encode_source, train_tokenizers
 from pretrain import LitGPT
 from torchinfo import summary
 
@@ -40,26 +42,8 @@ PROJECT = "gpt"
 RESUME_MUST_MATCH = (
     "dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
     "moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense moe_aux "
-    "global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema seed"
-).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the corpus may differ if it extends the checkpoint's, `check_prefix`)
-
-
-def check_prefix(old: Path, new: Path) -> None:
-    """A run may continue on a different corpus build only if the new one starts with the old: the same tokenizer, the same
-    validation tokens, and the old training tokens as its first tokens (so every window the old run saw is a window of the
-    new corpus, with the same contents)."""
-    if old.resolve() == new.resolve():
-        return
-    if (old / "tokenizer.json").read_bytes() != (new / "tokenizer.json").read_bytes():
-        raise SystemExit(f"--resume: the tokenizer of {new} differs from that of the checkpoint's corpus {old}")
-    for split in ("validation", "train"):
-        a, b = Shards(old / split), Shards(new / split)
-        if len(a) > len(b) or (split == "validation" and len(a) != len(b)):
-            raise SystemExit(f"--resume: the {split} split of {new} ({len(b):,} tokens) does not contain that of the checkpoint's corpus {old} ({len(a):,})")
-        for i in range(0, len(a), 1 << 26):
-            j = min(i + (1 << 26), len(a))  # the old corpus's range only: the new one goes on past it
-            if not np.array_equal(a[i:j], b[i:j]):
-                raise SystemExit(f"--resume: the {split} tokens of {new} differ from those of the checkpoint's corpus {old} (from token {i:,}): it is not an extension of it")
+    "tokenizer vocab_size mix global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema seed"
+).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the mix, so the same windows in the same plan)
 
 
 def resume_mismatches(old: dict, cfg: Config) -> list[str]:
@@ -69,7 +53,7 @@ def resume_mismatches(old: dict, cfg: Config) -> list[str]:
     return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f, default(f)) != getattr(cfg, f)]
 
 
-def resume_state(cfg: Config, root: Path) -> tuple[dict, list[dict]]:
+def resume_state(cfg: Config, n_windows: int) -> tuple[dict, list[dict]]:
     """Validates `--resume` against the checkpoint and returns it with the data order stages of the run it continues."""
     ckpt = torch.load(cfg.resume, map_location="cpu", weights_only=False)
     old = ckpt["hyper_parameters"]["cfg"]
@@ -87,35 +71,37 @@ def resume_state(cfg: Config, root: Path) -> tuple[dict, list[dict]]:
         print(f"WARNING: unknown data order; roughly {seen:,} windows were seen and a fresh permutation will repeat about that share of them.")
         return ckpt, []
     assert order["seed"] == cfg.seed and order["block_size"] == cfg.block_size, order
-    old_root = corpus_root(old["dataset"]) / old["corpus_build"] if old.get("corpus_build") else root  # the checkpoint's own dataset: a run may continue on an extension of it under another name
-    check_prefix(old_root, root)
-    if "stages" in order:
-        return ckpt, order["stages"]
-    n = (load_meta(cfg.dataset, "train", root=old_root)["length"] - 1) // cfg.block_size  # perm-v1: one stage over the checkpoint's own corpus
-    return ckpt, [{"n": n, "seed": order["seed"], "count": order["windows_seen"]}]
+    if any(st["n"] != n_windows for st in order["stages"]):
+        raise SystemExit(f"--resume: the checkpoint's data order is over {order['stages'][0]['n']:,} windows, the mix now has {n_windows:,}: the sources were encoded again or the mix changed")
+    return ckpt, order["stages"]
 
 
 def pretrain(cfg: Config) -> None:
     seed_everything(cfg.seed, deterministic=cfg.deterministic)
-    root = corpus_root(cfg.dataset) / cfg.corpus_build if cfg.corpus_build else corpus_dir(cfg.dataset)  # --corpus-build pins a build, so a new `prepare` cannot change a queue of runs
-    cfg.corpus_build = str(root.resolve().relative_to(corpus_root(cfg.dataset).resolve()))
-    train_meta = load_meta(cfg.dataset, "train", root=root)
-    val_meta = load_meta(cfg.dataset, "validation", root=root)
-    # The corpus decides the vocabulary, so the config that is logged and saved in checkpoints is the one that ran.
-    cfg.vocab_size, cfg.eot_id = train_meta["vocab_size"], train_meta["eot_id"]
-    cfg.tokens_per_byte = val_meta["length"] / val_meta["num_bytes"]
-    ckpt, stages = resume_state(cfg, root) if cfg.resume else (None, [])
+    weights = cfg.mix_weights
+    train_meta = {name: load_meta(corpus_root(cfg, name), "train") for name in weights}
+    val_meta = {name: load_meta(corpus_root(cfg, name), "validation") for name in cfg.val_names}
+    for name, meta in {**train_meta, **val_meta}.items():
+        if meta["vocab_size"] != cfg.vocab_size:
+            raise SystemExit(f"{corpus_root(cfg, name)} has vocab {meta['vocab_size']}, --vocab-size is {cfg.vocab_size}")
+    # The corpus decides the end-of-text id and the bytes per token, so the config that is logged and saved in checkpoints is the one that ran.
+    cfg.eot_id = next(iter(train_meta.values()))["eot_id"]
+    cfg.tokens_per_byte = {name: meta["length"] / meta["num_bytes"] for name, meta in val_meta.items()}
+    lengths = {name: (meta["length"] - 1) // cfg.block_size for name, meta in train_meta.items()}
+    n_windows = int(min(lengths[name] / weights[name] for name in weights))  # one epoch of the mix (`data.mix_plan`)
+    train_tokens = n_windows * cfg.block_size + 1
+    ckpt, stages = resume_state(cfg, n_windows) if cfg.resume else (None, [])
     seen = consumed(stages)
     if cfg.max_flops or cfg.tokens_per_param:  # needs the vocabulary above: the output projection is part of the parameters and the FLOPs per token
         wanted = cfg.budget_wanted
-        cfg.max_steps = cfg.budget_steps(train_meta["length"])
+        cfg.max_steps = cfg.budget_steps(train_tokens)
         if wanted > cfg.max_steps + cfg.val_every:
-            print(f"WARNING: {f'max_flops {cfg.max_flops:.1e}' if cfg.max_flops else f'tokens_per_param {cfg.tokens_per_param:g}'} needs {wanted:,} steps but one pass over the {train_meta['length']:,}-token corpus is {cfg.max_steps:,}: capped, because more would repeat data (prepare a bigger corpus for a longer run)")
+            print(f"WARNING: {f'max_flops {cfg.max_flops:.1e}' if cfg.max_flops else f'tokens_per_param {cfg.tokens_per_param:g}'} needs {wanted:,} steps but one pass over the {train_tokens:,}-token mix is {cfg.max_steps:,}: capped, because more would repeat data (download more text, or mix in fewer sources, for a longer run)")
     if ckpt is not None:
         done = ckpt["global_step"]
         if cfg.max_steps <= done:
             raise SystemExit(f"--resume: the checkpoint is at step {done:,} and the budget is {cfg.max_steps:,} steps in total: raise --max-flops or --tokens-per-param (they are the run's total, not the extra)")
-        print(f"Resuming {cfg.resume} at step {done:,} ({ckpt['tokens_seen']:,} tokens): {cfg.max_steps - done:,} more steps on {(train_meta['length'] - 1) // cfg.block_size - len(seen):,} unseen windows")
+        print(f"Resuming {cfg.resume} at step {done:,} ({ckpt['tokens_seen']:,} tokens): {cfg.max_steps - done:,} more steps on {n_windows - len(seen):,} unseen windows")
     if cfg.cooldown:
         start = cfg.max_steps - cfg.cooldown
         if cfg.lr_schedule != "constant" or start < cfg.warmup:
@@ -125,12 +111,12 @@ def pretrain(cfg: Config) -> None:
                              "a gap would run on at the peak LR, an overlap would jump the LR down at the resume. Set --max-flops so that the two match")
         print(f"LR: the peak until step {start:,}, then a linear decay to {cfg.min_lr_ratio:g} x peak over the last {cfg.cooldown:,} steps")
     tokens = cfg.max_steps * cfg.global_batch
-    print(f"{cfg.dataset}: {train_meta['length']:,} train tokens; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
+    print(f"{cfg.tokenizer}-{cfg.vocab_size}, mix {', '.join(f'{k} {v:.2f}' for k, v in weights.items())}: {train_tokens:,} train tokens per epoch; validated on {', '.join(cfg.val_names)}; {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), peak lr {cfg.peak_lr:.2e}")
     if cfg.moe_experts:
         print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens / cfg.n_params_active:.1f} per parameter = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
     module = LitGPT(asdict(cfg))
-    module.prev_stages, module.n_windows = stages, (train_meta["length"] - 1) // cfg.block_size
+    module.prev_stages, module.n_windows = stages, n_windows
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)
 
     trainer = make_trainer(
@@ -139,7 +125,7 @@ def pretrain(cfg: Config) -> None:
         accumulate_grad_batches=cfg.grad_accum,
         devices=cfg.devices, strategy="ddp" if cfg.devices > 1 else "auto",
     )  # fmt: skip
-    trainer.fit(module, GPTData(cfg, root, seen=seen), ckpt_path=cfg.resume or None)
+    trainer.fit(module, GPTData(cfg, seen=seen), ckpt_path=cfg.resume or None)
     # The corpus has no test split: the validation windows chose the checkpoint and are the final score.
 
 
@@ -148,7 +134,7 @@ def sample(cfg: SampleConfig) -> None:
     device = get_device()
     module = load_module(LitGPT, cfg.ckpt, map_location=device).to(device)
     model_cfg = module.cfg
-    tok = load_tokenizer(model_cfg.dataset, root=checkpoint_corpus(model_cfg))
+    tok = load_tokenizer(model_cfg)
     ids = [int(t) for t in tok.encode(cfg.prompt)] if cfg.prompt else [model_cfg.eot_id]
     prompt = torch.tensor([ids] * cfg.num_samples, device=device)
     g = torch.Generator(device=device).manual_seed(cfg.seed)
@@ -164,19 +150,19 @@ def sample(cfg: SampleConfig) -> None:
 def synth(cfg: SynthConfig) -> None:
     import synth as syn
 
-    root = corpus_dir(cfg.dataset)
-    tok = load_tokenizer(cfg.dataset)
-    val_meta, train_meta = load_meta(cfg.dataset, "validation"), load_meta(cfg.dataset, "train")
+    root = tokens_dir(cfg.tokenizer, cfg.vocab_size, cfg.source)
+    tok = load_tokenizer(Config(tokenizer=cfg.tokenizer, vocab_size=cfg.vocab_size, mix=cfg.source))
+    val_meta, train_meta = load_meta(root, "validation"), load_meta(root, "train")
     val = Shards(root / "validation", meta=val_meta)
     train = Shards(root / "train", meta=train_meta)
     val_ids = np.asarray(val[0 : len(val)], dtype=np.int64)
     train_ids = np.asarray(train[0 : min(len(train), syn.LM_TOKENS)], dtype=np.int64)
     docs = syn.documents(val_ids, val_meta["eot_id"], tok)
     sets, manifest = syn.build(docs=docs, val_ids=val_ids, train_ids=train_ids, tok=tok, meta=val_meta, n=cfg.n, seed=cfg.seed,
-                               block_size=cfg.block_size, dataset=cfg.dataset, tokenizer=root / "tokenizer.json")
+                               block_size=cfg.block_size, dataset=f"{cfg.tokenizer}-{cfg.vocab_size}/{cfg.source}", tokenizer=root / "tokenizer.json")
     for name, items in sets.items():
         syn.show(name, items, cfg.show)
-    out = cfg.out or corpus_root(cfg.dataset) / "synthetic"
+    out = cfg.out or root / "synthetic"
     syn.write(out, sets, manifest)
     print(f"\nwrote {len(sets)} sets and manifest.json to {out}")
 
@@ -196,8 +182,9 @@ def describe(cfg: DescribeConfig) -> None:
 
 
 Command = (
-    Annotated[PrepareConfig, tyro.conf.subcommand("prepare")]
-    | Annotated[MixConfig, tyro.conf.subcommand("mix")]
+    Annotated[DownloadConfig, tyro.conf.subcommand("download")]
+    | Annotated[TokenizerConfig, tyro.conf.subcommand("tokenizer")]
+    | Annotated[EncodeConfig, tyro.conf.subcommand("encode")]
     | Annotated[Config, tyro.conf.subcommand("pretrain")]
     | Annotated[DescribeConfig, tyro.conf.subcommand("describe")]
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
@@ -210,10 +197,14 @@ Command = (
 
 def main(cmd: Command) -> None:
     match cmd:
-        case PrepareConfig():
-            prepare_corpus(cmd)
-        case MixConfig():
-            mix_corpus(cmd)
+        case DownloadConfig():
+            download_source(cmd)
+            sys.stdout.flush()
+            os._exit(0)  # the stream is abandoned half read, and pyarrow's prefetch threads crash the interpreter's normal shutdown (exit code 134) after the files are written
+        case TokenizerConfig():
+            train_tokenizers(cmd)
+        case EncodeConfig():
+            encode_source(cmd)
         case DescribeConfig():  # before Config: a subclass
             describe(cmd)
         case Config():
