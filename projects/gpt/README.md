@@ -1,21 +1,22 @@
 # GPT
 
 A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix, `--input-proj` adds a dim x dim linear after the embedding lookup),
-pretrained on a token corpus (FineWeb-Edu by default; TinyStories for quick checks, about 5.9M parameters with the defaults). The corpus is stored as token
+pretrained on a mix of token corpora (FineWeb-Edu by default; Wikipedia, code, math, books and chat are the other sources; about 5.9M parameters with the defaults). Each source is stored as token
 shards, and SFT, DPO and GRPO will be further stages of this project, each starting from the previous stage's checkpoint. Phase 0, a scaling study on TinyStories and Muon
 runs on FineWeb-Edu, is behind us: its analysis commands, sweeps and write-up are at the git tag `gpt-phase0` (`git show gpt-phase0:projects/gpt/README.md`).
 
 | | |
 | --- | --- |
 | W&B project | `gpt`, group `pretrain` (later `sft`, `dpo`, `grpo`) |
-| Data | `<DATA_ROOT>/gpt/<dataset>/current/`: `tokenizer.json` and `train/`, `validation/` token shards |
+| Data | `<DATA_ROOT>/gpt/{raw,tokenizers,tokens}/`: raw text per source, tokenizer sets, token shards per tokenizer, size and source (see "Data pipeline") |
 | Local run files | `<RUNS_ROOT>/gpt/<run id>/` |
 | Extra dependencies | none |
 
 ```
-uv run projects/gpt/cli.py prepare                       # download, train the tokenizer, write token shards
-uv run projects/gpt/cli.py mix                           # a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
-uv run projects/gpt/cli.py pretrain                      # pretrain; --max-steps, --dim, --n-layers, --block-size, ...
+uv run projects/gpt/cli.py download --source wiki        # raw text of one source, enough for 500M tokens at vocab 4096 (fineweb-edu, wiki, code, math, books, chat)
+uv run projects/gpt/cli.py tokenizer                     # one 32,768 BPE on a byte-balanced sample of the sources, and its 4,096 / 8,192 / 16,384 / 24,576 prefixes
+uv run projects/gpt/cli.py encode                        # every source with every tokenizer size into token shards
+uv run projects/gpt/cli.py pretrain --vocab-size 16384 --mix fineweb-edu=0.7,wiki=0.3   # pretrain; --max-steps, --dim, --n-layers, --block-size, ...
 uv run projects/gpt/cli.py sample --ckpt <checkpoint> --prompt "Once upon a time"
 uv run projects/gpt/cli.py prepare-evals                 # download the evaluation sets (once)
 uv run projects/gpt/cli.py eval runs/gpt/<run id>        # score a run: loss sets, grammar, zero-shot multiple choice (see "Evaluation")
@@ -29,41 +30,39 @@ dominated by the initial weights.
 
 | Command | What it does |
 | --- | --- |
-| `prepare` | Streams a dataset into temporary text shards, trains a byte-level BPE with gigatoken, encodes every shard and writes the token shards. `--dataset fineweb-edu` (default; the 10BT sample, 10,000 documents held out for validation, 32,768 tokens) or `fineweb-edu-4k` (the same text with a 4,096 vocabulary, its own corpus directory) or `tinystories`; `--max-docs` caps the training documents and `--max-tokens` the training tokens (about: it reads text until the rate measured on the tokenizer's documents reaches the count). |
+| `download` | Streams one source's documents (`--source fineweb-edu`, `wiki`, `code`, `math`, `books` or `chat`; the table under "Data pipeline") into text shards of `--shard-mb` MB: enough text for `--tokens` (500M) tokens at a 4,096 vocabulary, measured with a throwaway BPE on the first `--sample-mb` MB, and a fixed validation set. Wikipedia drops the articles of WikiText-103's validation and test sets. |
+| `tokenizer` | Trains one BPE of the largest `--sizes` entry on a sample of `--sample-mb` MB with the `--sources` shares of its bytes (gigatoken), and writes every size as a prefix of it. Records each source's tokens per byte on its validation text at every size. |
+| `encode` | Encodes the downloaded sources with every size of a tokenizer set (`--tokenizer`, `--vocab`, `--sources` narrow it) into token shards, every document followed by an end-of-text id. |
 | `describe` | Prints torch's environment (version, devices, dtype, threads), the model of the flags (`--dim`, `--n-layers`, `--ff-mult`, `--aspect`, `--block-size`, ... as `pretrain`), its parameter counts (and, for a mixture of experts, the active ones) and training FLOPs per token, the torchinfo summary of the network (as `pretrain` prints it, one level deeper: the attention and MLP of each block) and one forward pass on CPU. No corpus and no training: `--vocab-size` (4096 by default) stands in for the corpus's. |
-| `pretrain` | Trains on the corpus. Takes the vocabulary and end-of-text id from it. Checkpoints the best by `val/loss`. `--aspect A` sizes the model by `--n-layers` alone (width = A x layers), `--max-flops C` trains to a compute budget (steps = C / (FLOPs per token x `--global-batch`), at most one pass over the corpus), `--tokens-per-param R` trains to R tokens per parameter instead (steps = R x parameters / `--global-batch`, capped the same way; the parameters are the total with the tied embedding, as the tokens-per-parameter figures below count them, and for a MoE the ones a token uses; not together with `--max-flops`), and `--lr-width-exp p` scales the peak LR by `(256 / width) ** p`, so one learning-rate rule covers a ladder of sizes. |
-| `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). `--temperature 0` is greedy; `--repetition-penalty` > 1 discourages tokens already in the text. The tokenizer comes from the checkpoint's corpus build, or from the dataset's current build when that build is not on this machine. |
-| `prepare-evals` | Downloads the evaluation sets that are not in the HF cache (WikiText, PG-19, MMLU, ...) and saves the validation documents' URL and edu score (`validation/docs.json`) for the per-slice losses. |
+| `pretrain` | Trains on a mix of encoded sources (`--tokenizer`, `--vocab-size`, `--mix a=0.6,b=0.4`: the weights are the shares of a batch's windows, and `--val-sources` picks the texts it is scored on). Takes the end-of-text id from the corpus. Checkpoints the best by `val/loss`. `--aspect A` sizes the model by `--n-layers` alone (width = A x layers), `--max-flops C` trains to a compute budget (steps = C / (FLOPs per token x `--global-batch`), at most one pass over the corpus), `--tokens-per-param R` trains to R tokens per parameter instead (steps = R x parameters / `--global-batch`, capped the same way; the parameters are the total with the tied embedding, as the tokens-per-parameter figures below count them, and for a MoE the ones a token uses; not together with `--max-flops`), and `--lr-width-exp p` scales the peak LR by `(256 / width) ** p`, so one learning-rate rule covers a ladder of sizes. |
+| `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). `--temperature 0` is greedy; `--repetition-penalty` > 1 discourages tokens already in the text. The tokenizer is the checkpoint's own (`--tokenizer` and `--vocab-size` in its config). |
+| `prepare-evals` | Downloads the evaluation sets that are not in the HF cache (WikiText, PG-19, MMLU, ...) and saves the FineWeb-Edu validation documents' URL and edu score (`raw/fineweb-edu/validation/docs.json`) for the per-slice losses. |
 | `eval` | Scores checkpoints (run directories: their `last.ckpt`, EMA weights) on the evaluation suite below, offline; writes keyed reports in `eval/` and `eval/<task>/<metric>` to the run's W&B summary (full evaluations only). |
-| `synth` | Builds the synthetic evaluation sets from the validation split (`--n 500` items, `--seed`, `--block-size 2048`, `--show 5` items printed to read, `--out` for another directory): JSONL files and a `manifest.json` with their SHA-256s. No model or hand labels are involved. |
+| `synth` | Builds the synthetic evaluation sets from one source's validation split (`--tokenizer`, `--vocab-size`, `--source`, `--n 500` items, `--seed`, `--block-size 2048`, `--show 5` items printed to read, `--out` for another directory): JSONL files and a `manifest.json` with their SHA-256s. No model or hand labels are involved. |
 | `baseline` | Scores a GPT-2-style Hugging Face model (`--model openai-community/gpt2`, from the HF cache) on the text tasks, with the same items and scoring as `eval`, for comparison: `--tasks`, `--limit`, `--limit-tokens`, `--synth` (the synthetic sets' directory), `--out` (`baseline.json`, saved after each task). Skips `val`, `synth_copy` and `synth_loop`, whose data are in our tokenizer or corpus. Accuracies and `bpb` compare across tokenizers; a per-token loss does not. |
 
 Logged metrics: `train/loss`, `train/tokens_seen` and `train/flops` (cumulative over all devices; `flops` counts
-matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss`, `val/bpb` (bits per UTF-8 byte,
-comparable across tokenizers), `val/tokens_seen` and `val/flops` (the totals again, logged with the validation metrics so they can be the x-axis of a `val/` plot), and a text sample at every validation (`samples`), plus the shared `lr-`, `perf/` and
+matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss/<source>` and `val/bpb/<source>` (bits per UTF-8 byte,
+comparable across tokenizers) for every validation source, `val/loss`, `val/bpb` (their means weighted by the mix) and `val/bpb_mean` (the plain mean, which weighs the texts the same in every mix), `val/tokens_seen` and `val/flops` (the totals again, logged with the validation metrics so they can be the x-axis of a `val/` plot), and a text sample at every validation (`samples`), plus the shared `lr-`, `perf/` and
 `stats/` groups. There is no test split in these corpora: validation picks the checkpoint and is the final score. The validation set is
-`--val-tokens` tokens (2M) of evenly spaced windows, the same in every run whatever the micro-batch, so runs are comparable. The
+`--val-tokens` tokens (2M) of evenly spaced windows of each source's validation split, the same in every run whatever the micro-batch, so runs are comparable. The
 run's config in W&B also has `n_params`, `n_params_body` (outside the embedding), `flops_per_token` and `peak_lr`.
 
 Files:
 - `cli.py`: the one entry point; each command is a short function.
-- `config.py`: `Config` (the model, optimization and evaluation fields on top of `zoo.training.RunConfig`), and one config per other command (`PrepareConfig`, `MixConfig`, `DescribeConfig`, `SampleConfig`, `PrepareEvalsConfig`, `EvalConfig`, `SynthConfig`, `BaselineConfig`).
+- `config.py`: `Config` (the model, optimization and evaluation fields on top of `zoo.training.RunConfig`), and one config per other command (`DownloadConfig`, `TokenizerConfig`, `EncodeConfig`, `DescribeConfig`, `SampleConfig`, `PrepareEvalsConfig`, `EvalConfig`, `SynthConfig`, `BaselineConfig`).
 - `model.py`: the network and its KV-cache `generate`, shared by every stage.
 - `pretrain.py`: `LitGPT`, the pretraining `LightningModule`.
-- `data.py`: the corpus location, special tokens and `GPTData` (shuffled windows over the shards).
-- `prepare.py`: `SOURCES` (a new dataset is one more entry) and the sharded tokenize-and-write pipeline.
+- `data.py`: the data locations, special tokens, `MixWindows` / `mix_plan` (a mix of sources as one dataset) and `GPTData` (shuffled windows, one validation loader per source).
+- `prepare.py`: `SOURCES` (a new source is one more entry) and the three stages: `download_source`, `train_tokenizers` (with `truncate_bpe`) and `encode_source`.
+- `sweeps/vocab.sh`: the vocabulary sweep (5 sizes x 3 model sizes at equal FLOPs, run one after another; `DRY=1` prints the commands).
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
-- `sweeps/large_shapes.sh`: the stages that trained the base model (see "Reference models"): `final` continues 14 x 832 to 40 tokens per parameter on the 13.3B-token build and scores it, `decay` branches
-  a copy off that run's last checkpoint with the LR falling to zero over 10% more steps (W&B group `final`; `FINAL_*` pick another shape), and `wiki` repeats `decay` on a `cli.py mix` corpus (the whole base
-  followed by Wikipedia, sized so that Wikipedia is 20% of the windows the final run had not seen), so the resumed run trains on new FineWeb-Edu and new Wikipedia only. `MICRO=4096` shrinks the micro-batch
-  to fit beside other users of the GPU, `DRY=1` prints the commands. Its other stages (`probe`, `lr`, `ladder`, `confirm`, `big`, `followup`) are the phase-0 shape and LR sweeps.
 
 Notes:
 - **Shards.** Text goes to temporary shards of `--shard-mb` MB and tokens to `--shard-tokens` tokens per `.npy`
   shard, so RAM stays bounded whatever the corpus size. `zoo.data.text.Shards` reads them as one array.
-- **Rebuilds.** `prepare` stages a new version in `.builds/` and switches `current` after the tokenizer and both splits are ready.
-  Checkpoints record the version they trained on. Keep old builds while any checkpoint or active reader still uses them.
-  Legacy flat directories remain readable.
+- **Rebuilds.** Every stage writes to a temporary path and renames it into place when it is complete, so a failed run leaves nothing half built and `--force` replaces a stage whole.
+  A checkpoint records its tokenizer, vocabulary and mix; sources and tokenizers must not be rebuilt while a run that resumes from one is still wanted.
 - **Tokenizer.** gigatoken trains the BPE and encodes (in Rust, in parallel). Ids 256, 257, 258 are `<|endoftext|>`, `<|im_start|>`
   and `<|im_end|>`; the chat markers are unused in pretraining and reserved so SFT can use them without a new vocabulary.
 - **Loss.** Apple's cut cross-entropy (`--loss auto`: CUDA with bf16) computes the loss from hidden states and the tied
@@ -104,7 +103,7 @@ Notes:
 ## Evaluation
 
 `prepare-evals` fetches what the HF cache lacks (WikiText, PG-19, MMLU, and the sets added later: COPA, Winogrande, StoryCloze, CBT and LAMA, which is 116 MB) and, for FineWeb-Edu, saves the
-validation documents' URL and edu score to the active build's `validation/docs.json`. For cache-only scoring, set
+validation documents' URL and edu score to `raw/fineweb-edu/validation/docs.json`. For cache-only scoring, set
 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Use `--no-wandb` to skip publishing results.
 
 - `--quick` is a fast check: 500 items per task, 2M tokens of each loss set, and val, wikitext, blimp, hellaswag, piqa and sciq (each only where the flag is not given). It is saved apart from a full
@@ -118,8 +117,7 @@ validation documents' URL and edu score to the active build's `validation/docs.j
 Each completed task is saved to `<run dir>/eval/<key>.json`, keyed by the checkpoint SHA-256 and evaluation settings.
 Calls with matching keys can fill in tasks over time. Full evaluations also update `<run dir>/eval.json` with the latest
 full report. Quick checks using `--limit` or `--limit-tokens` have their own reports. W&B metrics use
-`eval/<task>/<metric>`, one history row at the run's last step so charts have a point (a full evaluation only: a `--limit` check does not overwrite it) and the run ID from the run's W&B directory when available. By default `eval` runs every task
-for FineWeb-Edu and `val` plus BLiMP for TinyStories.
+`eval/<task>/<metric>`, one history row at the run's last step so charts have a point (a full evaluation only: a `--limit` check does not overwrite it) and the run ID from the run's W&B directory when available. By default `eval` runs every task.
 
 | Task | Measures | Reports |
 | --- | --- | --- |
@@ -145,7 +143,7 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
   The `bpb` of the correct answer is smooth while the accuracy is still at chance, which is what a scaling-law fit needs. Loss sets are scored as in training, in windows of `block_size`
   tokens (a model never sees more context than it was trained with), and their `bpb` is the training `val/bpb` formula.
 - **Noise.** Every accuracy has its binomial standard error (`acc_se`): about 1.4% on a 1,000-item set, 0.5% on HellaSwag, 0.2% on BLiMP. A difference under two standard errors is not a result.
-- **Synthetic sets.** `cli.py synth` writes them to `<DATA_ROOT>/gpt/<dataset>/synthetic/` (`--out` changes it): 500 items each of kv, copy and repetition, 125 per lambada distance, 20 facts and 32 loop prompts. The sets are shuffled, so `--limit` takes a random sample, and `manifest.json` gives each file's SHA-256 and the counts requested, built and available. An eval reads a set only when its digest still matches the manifest, and records it in the result. Items are built to fit `--block-size` (2048 by default): a model with a shorter window skips the longer ones and reports how many. A kv item's bucket is its nominal distance; its measured filler, which lies 0 to 96 tokens under that, is kept as `distance_tokens`. The lambada trigram model counts the first 20M training tokens (`LM_TOKENS`), and a candidate is kept only when that model gives its target a geometric-mean probability of at most 0.02 (`LOCAL_MAX_P`). The sets are for seeing what a model does with long-range context, not a leaderboard: at 100 items the standard error is about 5 points.
+- **Synthetic sets.** `cli.py synth` writes them to `<DATA_ROOT>/gpt/tokens/<tokenizer>-<V>/<source>/synthetic/` (`--out` changes it): 500 items each of kv, copy and repetition, 125 per lambada distance, 20 facts and 32 loop prompts. The sets are shuffled, so `--limit` takes a random sample, and `manifest.json` gives each file's SHA-256 and the counts requested, built and available. An eval reads a set only when its digest still matches the manifest, and records it in the result. Items are built to fit `--block-size` (2048 by default): a model with a shorter window skips the longer ones and reports how many. A kv item's bucket is its nominal distance; its measured filler, which lies 0 to 96 tokens under that, is kept as `distance_tokens`. The lambada trigram model counts the first 20M training tokens (`LM_TOKENS`), and a candidate is kept only when that model gives its target a geometric-mean probability of at most 0.02 (`LOCAL_MAX_P`). The sets are for seeing what a model does with long-range context, not a leaderboard: at 100 items the standard error is about 5 points.
 - **Long answers.** An item whose longest answer fills the window cannot be scored by that model, so it is left out and counted in `skipped` (PIQA has recipes of 300 tokens: one of
   the first 500 items against a 256-token window, none at 1,024). A prompt longer than the window loses its start.
 - **Checked.** On a finished TinyStories run `loss_2m` equals the logged `val/loss` to 1e-4, and the two scoring paths (windows; padded prompt + answer batches) agree to 2e-6. On a random
@@ -155,18 +153,38 @@ for FineWeb-Edu and `val` plus BLiMP for TinyStories.
 ### Resuming a run
 
 `--cooldown N` makes the last N steps of a run decay the LR linearly from the peak to `--min-lr-ratio` x peak (constant before: `--lr-schedule` stays `constant`). With `--resume` it branches a decayed copy
-off a constant-LR run: set `--max-flops` so that max steps minus N is the checkpoint's step (`sweeps/large_shapes.sh decay` does the arithmetic). The run it came from is untouched, and the copy cannot be extended.
+off a constant-LR run: set `--max-flops` so that max steps minus N is the checkpoint's step. The run it came from is untouched, and the copy cannot be extended.
 
-`pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--tokens-per-param`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` or `--tokens-per-param` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint. The corpus may be another build, or another dataset name, if it starts with the checkpoint's (the tokenizer, the validation split and every training token are checked): `cli.py mix --base-tokens <all of the base>` writes such a corpus, the base followed by Wikipedia.
+`pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--tokens-per-param`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` or `--tokens-per-param` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint. The mix, tokenizer and vocabulary must equal the checkpoint's (the data order is a plan over the mix's windows, `data.mix_plan`, rebuilt from them); the corpus cannot be extended in place.
 
-## Corpora
+## Data pipeline
 
-The default corpus is built by `prepare --dataset fineweb-edu` (about an hour): 9.98B training tokens in 35 shards (9,662,101 documents, 45.9 GB of text, 0.217
-tokens per byte against TinyStories' 0.254, a mean document of about 1,030 tokens) and 10.4M validation tokens (10,000 documents), 18 GB on disk, so a run of a few billion tokens
-is a fraction of one pass. It lives in `<DATA_ROOT>/gpt/fineweb-edu/`. `prepare` writes about 45 GB of temporary text shards while it runs (deleted at the end) and about 20 GB of
-token shards, so it needs the big disk: `data/` and `runs/` are symlinks to `/mnt/ai/zoo/data` and `/mnt/ai/zoo/runs` (see `CLAUDE.md`), which is where the corpus and the runs live.
+Three stages, each cached under `<DATA_ROOT>/gpt/` (`data/` and `runs/` are symlinks to `/mnt/ai/zoo/...`, see `CLAUDE.md`), so a new vocabulary never downloads again and a data mix never encodes again:
 
-`fineweb-edu-4k` is the same text with a 4,096-token vocabulary (`prepare --dataset fineweb-edu-4k`); its 13.3B-token build `.builds/tmp7jiof76x` starts with the 3B-token one `.builds/tmp1t0hnt13`, so `--resume` can move onto it.
+```
+raw/<source>/{train,validation}/shard_NNNN.txt + meta.json      download   (once per source)
+tokenizers/<name>/tokenizer-<V>.json + meta.json                tokenizer  (once per set)
+tokens/<name>-<V>/<source>/{tokenizer.json,train,validation}    encode     (per size and source)
+```
+
+| Source | Hub dataset | Notes |
+| --- | --- | --- |
+| `fineweb-edu` | `HuggingFaceFW/fineweb-edu` sample-10BT | 5,000 validation documents |
+| `wiki` | `wikimedia/wikipedia` 20231101.en | seeded shuffle, articles under 1,000 characters skipped, WikiText-103's validation and test articles left out (title and 13-gram overlap) |
+| `code` | `codeparrot/codeparrot-clean` | Python files from GitHub |
+| `math` | `HuggingFaceTB/finemath` finemath-4plus | |
+| `books` | `emozilla/pg19` train | Project Gutenberg; PG-19's own test split is the `pg19` eval, so none of it is trained on; 50 validation books |
+| `chat` | `HuggingFaceTB/smoltalk` all | conversations in the `<|im_start|>role ... <|im_end|>` template, which is the only source with those markers in its text |
+
+- **One text for every vocabulary.** `download` reads enough text for 500M tokens at vocabulary 4,096, the most tokens per byte, and the validation documents are fixed. A larger vocabulary encodes the same bytes into fewer tokens (see `tokenizers/<name>/meta.json`), so a vocabulary sweep trains on the same text, not the same token count.
+- **Nested tokenizers.** One BPE of 32,768 tokens is trained on a byte-balanced sample of all the sources, and the smaller sizes are its prefixes: merge k makes token 259 + k, so the first V - 259 merges are the V-token tokenizer (a test checks that this equals training at that size). The tokenizer is trained on every source so that a mix experiment never changes it.
+- **A mix is a flag.** `--mix fineweb-edu=0.7,wiki=0.3` draws windows by weight from the encoded sources (`data.mix_plan`: a seeded random subset of each source's windows, so the epoch is `min(windows / weight)` windows and none repeats).
+
+### Comparing vocabularies and mixes
+
+- **Never compare a per-token loss across vocabularies.** Compare `val/bpb` (bits per UTF-8 byte of the same validation documents) and the evaluation suite (`eval`, which is in bits per byte or accuracy).
+- **Vocabulary sweep.** The model body (layers, width: the non-embedding parameters) and the text are the same across sizes; the embedding grows with the vocabulary (it is `V x dim`, a large share of a small model), and the training FLOPs per token include the `2 x V x dim` output projection (`Config.train_flops_per_token`). Compare at equal FLOPs, `--max-flops`, on `val/bpb`, and look at the per-source `val/bpb/<source>`; sweep several model sizes, since the best vocabulary grows with the model.
+- **Mix sweep.** Fix the tokenizer and size (the winner of the sweep), and the compute (`--max-flops`). Name the same `--val-sources` in every run, so that all mixes are scored on the same texts. A mix is better by `val/bpb_mean` (the plain mean over the sources) and the evaluation suite, not by `val/bpb`, which is weighted by the mix and rewards a mix for fitting its own validation set.
 
 ## Reference models
 
