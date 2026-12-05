@@ -11,6 +11,7 @@
 #   projects/gpt/sweeps/large_shapes.sh followup   24 x 448 LR check, 12 x 768 on to 1e18, 14 x 832, then their evals (about 7.5 hours)
 #   projects/gpt/sweeps/large_shapes.sh final     the base model: 14 x 832 (121M) continued from its 10 tokens/param run to 40 tokens/param (3.9e18 FLOPs), then its evals
 #   projects/gpt/sweeps/large_shapes.sh decay     a decayed copy of that base model: from its last checkpoint, 10% more steps (COOLDOWN=0.1) with the LR falling linearly to zero, then its evals
+#   MIX_BUILD=.builds/<name> projects/gpt/sweeps/large_shapes.sh wiki    the `decay` run again, on the FineWeb-Edu base + Wikipedia (`cli.py mix`) so that 20% of its windows are Wikipedia, then its evals
 #   projects/gpt/sweeps/large_shapes.sh evals      the loss sets, blimp and the rest on every run of the sweep but the LR bracket's losers
 #   DRY=1 projects/gpt/sweeps/large_shapes.sh all  print the commands, run nothing  (all = lr ladder confirm big evals; run probe first)
 #
@@ -51,7 +52,7 @@ micro_for() {   # the micro-batch tokens the probe chose for a shape (65536 = no
 # run_cmd NAME LOG ARGS...: pretrain with the common flags
 pretrain() {
   name=$1; shift
-  command=(uv run projects/gpt/cli.py pretrain --name "$name" --dataset fineweb-edu-4k --corpus-build "$CORPUS"
+  command=(uv run projects/gpt/cli.py pretrain --name "$name" --dataset "${DATASET:-fineweb-edu-4k}" --corpus-build "$CORPUS"
     --input-proj --doc-mask --block-size 2048 --global-batch 32768 --optimizer muon "$@")
 }
 
@@ -114,7 +115,7 @@ train() {
   extra=(); [ -n "$resume" ] && extra=(--resume "runs/gpt/$resume/checkpoints/last.ckpt")
   extra+=("${TRAIN_ARGS[@]}")   # more flags for the run (decay below sets --cooldown)
   pretrain "$name" --group $GROUP --n-layers "$layers" --dim "$dim" --global-layers "$((layers - 1))" \
-    --muon-lr "$muon_lr" --lr "$adam_lr" --micro-tokens "$(micro_for "$layers" "$dim")" --max-flops "$flops" "${extra[@]}"
+    --muon-lr "$muon_lr" --lr "$adam_lr" --micro-tokens "${MICRO:-$(micro_for "$layers" "$dim")}" --max-flops "$flops" "${extra[@]}"
   if [ -n "$DRY" ]; then echo "${command[@]}"; RUN_ID=dry-run; return 0; fi
   "${command[@]}" < /dev/null > "$LOGS/$name.log" 2>&1 || { echo "   failed, see $LOGS/$name.log"; return 1; }
   RUN_ID=$(grep -m1 -oP '^Run \K[0-9a-f]{8}' "$LOGS/$name.log")
@@ -215,10 +216,18 @@ PY
 )
   echo "base run $id: $cool decay steps, max_flops $flops"
   TRAIN_ARGS=(--cooldown "$cool")   # an array cannot be a one-command prefix assignment
-  CORPUS=.builds/tmp7jiof76x GROUP=final SUFFIX=-decay train decay "$FINAL_LAYERS" "$FINAL_DIM" "$FINAL_LR" "$flops" "$id" || return 1
+  CORPUS=${CORPUS:-.builds/tmp7jiof76x} GROUP=final SUFFIX=${SUFFIX:--decay} train decay "$FINAL_LAYERS" "$FINAL_DIM" "$FINAL_LR" "$flops" "$id" || return 1
   echo "evals: $RUN_ID"
   [ -n "$DRY" ] && return 0
-  uv run projects/gpt/cli.py eval runs/gpt/$RUN_ID --batch-tokens 16384 > $LOGS/eval-decay.log 2>&1 || echo "   evals failed, see $LOGS/eval-decay.log"
+  uv run projects/gpt/cli.py eval runs/gpt/$RUN_ID --batch-tokens 16384 > $LOGS/eval-${SUFFIX#-}.log 2>&1 || echo "   evals failed, see $LOGS/eval-${SUFFIX#-}.log"
+}
+
+# The `decay` run again (the same checkpoint, the same 14,750 steps, the same schedule), but on the corpus `cli.py mix` wrote: the whole FineWeb-Edu base followed by English Wikipedia
+# without WikiText-103's validation and test articles, sized so that Wikipedia is 20% of the windows the final run had not seen. The resumed run skips what the checkpoint
+# consumed and draws the decay's windows from the rest, so everything it trains on is new and about 20% of it is Wikipedia. `decay` is its control.
+wiki() {
+  [ -n "$MIX_BUILD" ] || { echo "pass MIX_BUILD=.builds/<name> (the build that cli.py mix printed)"; return 1; }
+  DATASET=fineweb-edu-wiki-4k CORPUS=$MIX_BUILD SUFFIX=-decay-wiki20 decay
 }
 
 case "$1" in
@@ -232,5 +241,6 @@ case "$1" in
   followup) followup ;;
   final) final ;;
   decay) decay ;;
-  *) echo "usage: $0 probe|lr|ladder|confirm|big|evals|followup|final|decay|all"; exit 1 ;;
+  wiki) wiki ;;
+  *) echo "usage: $0 probe|lr|ladder|confirm|big|evals|followup|final|decay|wiki|all"; exit 1 ;;
 esac
