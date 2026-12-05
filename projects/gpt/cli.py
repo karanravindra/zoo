@@ -3,6 +3,7 @@
   uv run projects/gpt/cli.py prepare [--dataset fineweb-edu]   download, train the tokenizer, write token shards
   uv run projects/gpt/cli.py mix [flags]                       a prepared corpus plus English Wikipedia (WikiText-103's validation and test articles left out)
   uv run projects/gpt/cli.py pretrain [flags]                  pretrain on the prepared corpus
+  uv run projects/gpt/cli.py describe [model flags]            print torch's environment and a model's summary: no corpus, no training
   uv run projects/gpt/cli.py sample --ckpt <checkpoint> [flags]  continue a prompt
   uv run projects/gpt/cli.py prepare-evals [--dataset ...]     download the evaluation sets, save the validation documents' metadata
   uv run projects/gpt/cli.py eval <run dir or checkpoint>...   score checkpoints: loss sets, grammar, zero-shot multiple choice; writes eval.json
@@ -27,8 +28,9 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import AnnealConfig, BaselineConfig, Config, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig, SynthConfig
+from config import AnnealConfig, BaselineConfig, Config, DescribeConfig, EvalConfig, LRFitConfig, MixConfig, OptimConfig, PrepareConfig, PrepareEvalsConfig, SampleConfig, ScalingConfig, ShapeConfig, SynthConfig
 from data import GPTData, checkpoint_corpus, consumed, corpus_dir, corpus_root, load_meta, load_tokenizer
+from model import Llama
 from prepare import mix_corpus, prepare_corpus
 from pretrain import LitGPT
 from torchinfo import summary
@@ -174,10 +176,22 @@ def synth(cfg: SynthConfig) -> None:
     print(f"\nwrote {len(sets)} sets and manifest.json to {out}")
 
 
+def describe(cfg: DescribeConfig) -> None:
+    """The torch environment, the model of the flags (the same network as `pretrain`), its torchinfo summary and one forward pass on CPU."""
+    print("== torch")
+    print(f"  version {torch.__version__}, cuda build {torch.version.cuda}, cuda available {torch.cuda.is_available()}, mps available {torch.backends.mps.is_available()}")
+    print(f"  selected device {get_device()}, default dtype {torch.get_default_dtype()}, threads {torch.get_num_threads()}")
+    print("== model")
+    print(f"  {cfg.n_layers} layers x {cfg.dim} wide, {cfg.n_heads} heads x {cfg.head_dim}, MLP hidden {cfg.hidden_dim}, block_size {cfg.block_size}, vocab {cfg.vocab_size}, tied {cfg.tie_embeddings}, input_proj {cfg.input_proj}")
+    print(f"  {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), {cfg.train_flops_per_token:.3e} training FLOPs per token")
+    summary(Llama(cfg).eval(), input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=3)
+
+
 Command = (
     Annotated[PrepareConfig, tyro.conf.subcommand("prepare")]
     | Annotated[MixConfig, tyro.conf.subcommand("mix")]
     | Annotated[Config, tyro.conf.subcommand("pretrain")]
+    | Annotated[DescribeConfig, tyro.conf.subcommand("describe")]
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
     | Annotated[PrepareEvalsConfig, tyro.conf.subcommand("prepare-evals")]
     | Annotated[EvalConfig, tyro.conf.subcommand("eval")]
@@ -197,6 +211,8 @@ def main(cmd: Command) -> None:
             prepare_corpus(cmd)
         case MixConfig():
             mix_corpus(cmd)
+        case DescribeConfig():  # before Config: a subclass
+            describe(cmd)
         case Config():
             pretrain(cmd)
         case SampleConfig():

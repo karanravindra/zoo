@@ -305,6 +305,11 @@ class AnnealConfig:
 
 
 @dataclass
+class DescribeConfig(Config):
+    """Print torch's environment, the model of the flags given (its configuration, torchinfo's summary and one forward pass on CPU). Reads no corpus and trains nothing: the vocabulary is `--vocab-size`, 4096 by default. Training flags are accepted and ignored."""
+
+
+@dataclass
 class SampleConfig:
     """Continue a prompt with a trained model."""
 
