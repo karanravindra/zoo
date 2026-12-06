@@ -45,7 +45,7 @@ Logged metrics: `train/loss`, `train/tokens_seen` and `train/flops` (cumulative 
 matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss/<source>` and `val/bpb/<source>` (bits per UTF-8 byte,
 comparable across tokenizers) for every validation source, `val/loss`, `val/bpb` (their means weighted by the mix) and `val/bpb_mean` (the plain mean, which weighs the texts the same in every mix), `val/tokens_seen` and `val/flops` (the totals again, logged with the validation metrics so they can be the x-axis of a `val/` plot), and a text sample at every validation (`samples`), plus the shared `lr-`, `perf/` and
 `stats/` groups. There is no test split in these corpora: validation picks the checkpoint and is the final score. The validation set is
-`--val-tokens` tokens (2M) of evenly spaced windows of each source's validation split, the same in every run whatever the micro-batch, so runs are comparable. The
+`--val-tokens` tokens (2M) of evenly spaced windows of each source's validation split, the same in every run whatever the micro-batch, so runs are comparable. Validation runs `--val-every` (250) steps apart at first, then each time the step count has grown by `--val-growth` (0.2) instead, so a long run validates less often as it goes and the last step is always validated (`--val-growth 0` is the fixed interval). The
 run's config in W&B also has `n_params`, `n_params_body` (outside the embedding), `flops_per_token` and `peak_lr`.
 
 Files:

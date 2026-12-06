@@ -82,7 +82,8 @@ class Config(RunConfig):
     grad_clip: float = 1.0
     log_every: int = 20  # steps between logged train metrics
     # evaluation
-    val_every: int = 250  # steps between validations (and text samples)
+    val_every: int = 250  # fewest steps between validations (and text samples); the token budget (--max-flops, --tokens-per-param) rounds down to a multiple of it
+    val_growth: float = 0.2  # validate again once the step count has grown by this fraction (but at least val_every steps later): a long run validates less often as it goes, and a short one keeps the dense early points; 0 = every val_every steps
     val_tokens: int = 2_000_000  # tokens in the validation set: the same evenly spaced windows in every run, whatever the micro-batch, so runs are comparable
     val_by_pos: bool = False  # also log the validation loss by position in the window (val/loss_pos_<from>_<to>), to compare context lengths
     sample_prompt: str = "Once upon a time"  # continued at every validation and logged to W&B as text
@@ -104,6 +105,8 @@ class Config(RunConfig):
         _ = self.moe_layers  # validates the moe_* fields
         if self.max_flops and self.tokens_per_param:
             raise ValueError("set max_flops or tokens_per_param, not both: each decides max_steps")
+        if self.val_every < 1 or self.val_growth < 0:
+            raise ValueError(f"val_every must be at least 1 and val_growth at least 0 (got {self.val_every}, {self.val_growth})")
         if self.micro_tokens:
             self.batch_size = max(min(self.micro_tokens, self.global_batch // self.devices) // self.block_size, 1)
 
@@ -219,13 +222,29 @@ class Config(RunConfig):
 
     def budget_steps(self, train_tokens: int) -> int:
         """`max_steps` for the `max_flops` or `tokens_per_param` budget: the steps that spend it, at most one pass over
-        `train_tokens` (so no window repeats), rounded down to a multiple of `val_every` so that the last step is validated."""
+        `train_tokens` (so no window repeats), rounded down to a multiple of `val_every`."""
         windows = (train_tokens - 1) // self.block_size
         per_epoch = windows // (self.batch_size * self.devices) // self.grad_accum
         steps = min(self.budget_wanted, per_epoch) // self.val_every * self.val_every
         if steps < 1:
             raise ValueError(f"the budget (max_flops {self.max_flops:.1e}, tokens_per_param {self.tokens_per_param:g}) is less than one validation interval ({self.val_every} steps) of this model")
         return steps
+
+    def position_buckets(self) -> list[tuple[int, int]]:
+        """Position ranges (from, to) of a window that `val_by_pos` reports separately: 0-32, 32-64, 64-128, ... up to block_size."""
+        edges = [0] + [e for e in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192) if e < self.block_size] + [self.block_size]
+        return list(zip(edges[:-1], edges[1:]))
+
+    @property
+    def val_steps(self) -> list[int]:
+        """The optimizer steps that are validated, and always the last: `val_every` apart at first, then each a `val_growth` fraction
+        after the one before. A point depends only on the ones before it, so it is the same in a run of any length."""
+        steps, s = [], 0
+        while (s := s + max(self.val_every, round(s * self.val_growth))) < self.max_steps:
+            steps.append(s)
+        while steps and self.max_steps - steps[-1] < self.val_every:  # no second validation within val_every steps of the last
+            steps.pop()
+        return steps + [self.max_steps]
 
 
 @dataclass

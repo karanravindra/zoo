@@ -29,7 +29,7 @@ from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, Encod
 from data import GPTData, consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
 from prepare import download_source, encode_source, train_tokenizers
-from pretrain import LitGPT
+from pretrain import LitGPT, ValSchedule
 from torchinfo import summary
 
 from zoo.data.text import Shards
@@ -115,13 +115,15 @@ def pretrain(cfg: Config) -> None:
     if cfg.moe_experts:
         print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens / cfg.n_params_active:.1f} per parameter = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
+    val_steps = [s for s in cfg.val_steps if ckpt is None or s > ckpt["global_step"]]
+    print(f"{len(val_steps)} validations: every {cfg.val_every} steps at first, then {cfg.val_growth:.0%} further apart each time" + (f", the last at step {val_steps[-1]:,}" if val_steps else ""))
     module = LitGPT(asdict(cfg))
     module.prev_stages, module.n_windows = stages, n_windows
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)
 
     trainer = make_trainer(
-        cfg, PROJECT, stage="pretrain", monitor="val/loss", mode="min",
-        val_check_interval=cfg.val_every * cfg.grad_accum, check_val_every_n_epoch=None,  # in micro-batches, across epochs
+        cfg, PROJECT, stage="pretrain", monitor="val/loss", mode="min", callbacks=[ValSchedule(val_steps)],
+        val_check_interval=cfg.grad_accum, check_val_every_n_epoch=None,  # asked after every optimizer step (in micro-batches, across epochs); ValSchedule says when to
         accumulate_grad_batches=cfg.grad_accum,
         devices=cfg.devices, strategy="ddp" if cfg.devices > 1 else "auto",
     )  # fmt: skip

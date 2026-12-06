@@ -1,4 +1,5 @@
 import json
+import lightning as L
 import math
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 import torch.nn.functional as F
+from lightning.pytorch.callbacks import ModelCheckpoint
+from torch.utils.data import DataLoader, TensorDataset
 
 import cli
 import data
@@ -520,6 +523,70 @@ class GPTTests(unittest.TestCase):
         self.assertEqual(capped.budget_steps(256 * 100 + 1), 100)  # one pass: 1,600 windows, 16 per step (one micro-batch of 16 x 16 tokens)
         with self.assertRaises(ValueError):
             Config(**(dense.__dict__ | {"max_flops": 1e12}))  # both budgets set
+
+
+class ValScheduleTests(unittest.TestCase):
+    def cfg(self, **kw) -> Config:
+        return Config(**({"vocab_size": 32, "dim": 16, "head_dim": 8, "n_layers": 2, "block_size": 16, "eot_id": 1, "multiple_of": 8, "val_every": 10, "val_growth": 0.5, "max_steps": 100} | kw))
+
+    def test_val_steps_start_dense_then_spread_and_end_at_the_last_step(self) -> None:
+        steps = self.cfg().val_steps
+        self.assertEqual(steps[:3], [10, 20, 30])  # val_every apart until a val_growth step is longer
+        self.assertEqual(steps[-1], 100)
+        gaps = [b - a for a, b in zip([0] + steps, steps)]
+        self.assertTrue(all(g >= 10 for g in gaps))
+        self.assertEqual(gaps[:-1], sorted(gaps[:-1]))  # never closer again
+        self.assertGreater(gaps[-2], gaps[0])
+        self.assertEqual(self.cfg(val_growth=0).val_steps, list(range(10, 101, 10)))  # 0 = the old fixed interval
+        self.assertEqual(self.cfg(max_steps=7).val_steps, [7])  # shorter than val_every: just the end
+        self.assertEqual(self.cfg(val_growth=0, max_steps=110).val_steps, list(range(10, 111, 10)))
+        self.assertEqual(self.cfg(val_growth=0, max_steps=103).val_steps, list(range(10, 91, 10)) + [103])  # 100 is within val_every of 103, so it is dropped
+        self.assertEqual(self.cfg(max_steps=1000).val_steps[: len(steps) - 1], steps[:-1])  # a longer run validates at the same early steps
+        self.assertLess(len(self.cfg(max_steps=100_000).val_steps), 60)  # logarithmic, not 10,000 validations
+        with self.assertRaises(ValueError):
+            self.cfg(val_growth=-0.1)
+
+    def fit(self, steps: list[int], max_steps: int, ckpt_path: str | None = None, save_to: str | None = None) -> list[int]:
+        """Fits a tiny module on CPU with 2 micro-batches per step and returns the optimizer steps it validated after."""
+        seen: list[int] = []
+
+        class Tiny(L.LightningModule):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = torch.nn.Linear(2, 1)
+
+            def training_step(self, batch, i):
+                return self.w(batch[0]).pow(2).mean()
+
+            def validation_step(self, batch, i):
+                self.log("val/loss", self.w(batch[0]).pow(2).mean())
+
+            def on_validation_epoch_end(self) -> None:
+                if not self.trainer.sanity_checking:
+                    seen.append(self.trainer.global_step)
+
+            def configure_optimizers(self):
+                return torch.optim.SGD(self.parameters(), lr=0.01)
+
+        data = TensorDataset(torch.randn(200, 2))
+        with tempfile.TemporaryDirectory() as d:
+            best = ModelCheckpoint(dirpath=d, monitor="val/loss", mode="min", save_last=True)  # as in make_trainer: it needs val/loss at every validation it sees
+            trainer = L.Trainer(
+                max_steps=max_steps, accumulate_grad_batches=2, val_check_interval=2, check_val_every_n_epoch=None, limit_val_batches=0.5,
+                callbacks=[pretrain.ValSchedule(steps), best], logger=False, enable_progress_bar=False, enable_model_summary=False, accelerator="cpu",
+            )  # fmt: skip
+            trainer.fit(Tiny(), DataLoader(data, batch_size=1), DataLoader(data, batch_size=10), ckpt_path=ckpt_path)
+            self.assertEqual(trainer.limit_val_batches, 0.5)  # put back for whatever runs after the fit
+            self.assertTrue((Path(d) / "last.ckpt").exists())
+            if save_to:
+                trainer.save_checkpoint(save_to)
+        return seen
+
+    def test_validation_runs_after_exactly_the_scheduled_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ckpt = str(Path(d) / "a.ckpt")
+            self.assertEqual(self.fit([3, 7, 12], max_steps=12, save_to=ckpt), [3, 7, 12])
+            self.assertEqual(self.fit([15, 20], max_steps=20, ckpt_path=ckpt), [15, 20])  # a resumed run keeps counting from the checkpoint's step
 
 
 class HFTaskTests(unittest.TestCase):

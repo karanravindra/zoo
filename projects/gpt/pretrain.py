@@ -8,11 +8,30 @@ import torch.nn.functional as F
 from config import Config
 from cut_cross_entropy import linear_cross_entropy
 from data import load_tokenizer
+from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import WandbLogger
 from model import Llama
 
 from zoo.metrics.text import bits_per_byte
 from zoo.training import compile_, make_scheduler
+
+
+class ValSchedule(Callback):
+    """Validates after the given optimizer steps and no others. Lightning asks at the end of every batch whether to validate (the trainer is
+    built with `val_check_interval` of one optimizer step) and skips it while `limit_val_batches` is 0, so this sets that after each batch."""
+
+    def __init__(self, steps: list[int]):
+        self.steps = frozenset(steps)
+        self.limit: int | float = 1.0
+
+    def on_train_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        self.limit = trainer.limit_val_batches  # what the run asked for, put back at the end
+
+    def on_train_batch_end(self, trainer: L.Trainer, pl_module: L.LightningModule, outputs, batch, batch_idx: int) -> None:
+        trainer.limit_val_batches = self.limit if trainer.global_step in self.steps else 0
+
+    def on_train_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        trainer.limit_val_batches = self.limit
 
 
 class LitGPT(L.LightningModule):
@@ -72,10 +91,7 @@ class LitGPT(L.LightningModule):
         return linear_cross_entropy(h, w, y, impl=self.loss_impl, reduction="none")
 
     def position_buckets(self) -> list[tuple[int, int]]:
-        """Position ranges (from, to) of a window that `val_by_pos` reports separately: 0-32, 32-64, 64-128, ... up to block_size."""
-        t = self.cfg.block_size
-        edges = [0] + [e for e in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192) if e < t] + [t]
-        return list(zip(edges[:-1], edges[1:]))
+        return self.cfg.position_buckets()
 
     def training_step(self, window: torch.Tensor, batch_idx: int) -> torch.Tensor:
         cfg = self.cfg
