@@ -689,6 +689,67 @@ class HfDatasetTests(unittest.TestCase):
         self.assertEqual([r["label"] for r in ds.select([3, 0])], [3, 0])
 
 
+import importlib.util
+
+HAS_HARNESS = importlib.util.find_spec("lm_eval") is not None
+
+
+@unittest.skipUnless(HAS_HARNESS, "lm-evaluation-harness is in the gpt group: uv run --group gpt")
+class OfficialHarnessTests(unittest.TestCase):
+    def fake_scorer(self):
+        seen = {}
+
+        def score(ctxs, conts, label, plan_key=None):
+            seen["ctxs"], seen["conts"] = ctxs, conts
+            return np.arange(len(ctxs), dtype=float), np.array([True, False][: len(ctxs)] + [False] * max(0, len(ctxs) - 2))
+
+        return SimpleNamespace(eot=0, encode=lambda text: [ord(c) for c in text], score=score), seen
+
+    def requests(self, *pairs):
+        from lm_eval.api.instance import Instance
+
+        return [Instance(request_type="loglikelihood", doc={}, arguments=pair, idx=i) for i, pair in enumerate(pairs)]
+
+    def test_the_adapter_splits_pairs_as_the_harness_does_and_starts_a_document_with_the_end_of_text_token_when_asked(self):
+        from harness import ScorerLM
+
+        sc, seen = self.fake_scorer()
+        out = ScorerLM(sc, add_bos=True).loglikelihood(self.requests(("ab ", "cd"), ("", "xy")), disable_tqdm=True)
+        # the trailing space of the context moves to the continuation; an empty context is the end-of-text id alone; none is put twice
+        self.assertEqual(seen["ctxs"], [[0, ord("a"), ord("b")], [0]])
+        self.assertEqual(seen["conts"], [[ord(" "), ord("c"), ord("d")], [ord("x"), ord("y")]])
+        self.assertEqual(out, [(0.0, True), (1.0, False)])
+        ScorerLM(sc, add_bos=False).loglikelihood(self.requests(("ab", " cd")), disable_tqdm=True)
+        self.assertEqual(seen["ctxs"], [[ord("a"), ord("b")]])  # the harness's own default: no token before the context
+
+    def test_an_official_run_has_its_own_key_and_file_and_marks_the_tasks_it_ran_itself(self):
+        results = {"sciq": {"n": 500, "acc": 0.6, "acc_se": 0.02, "acc_norm": 0.5, "acc_norm_se": 0.02, "harness": "lm-eval 9.9"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "first.ckpt"
+            path.write_bytes(b"first checkpoint")
+            ours = EvalConfig(ckpts=(path,), tasks=("val", "sciq"), wandb=False)
+            official = EvalConfig(ckpts=(path,), tasks=("val", "sciq"), wandb=False, harness="official")
+            with patch("harness.official_version", return_value="lm-eval 9.9"):
+                key, info = eval_identity(path, ours)
+                official_key, official_info = eval_identity(path, official)
+                self.assertNotEqual(key, official_key)
+                self.assertNotIn("harness", info["settings"])  # the keys of our own runs are the ones they were
+                self.assertEqual((official_info["settings"]["harness"], official_info["settings"]["official_bos"]), ("lm-eval 9.9", False))
+                self.assertNotEqual(official_key, eval_identity(path, EvalConfig(ckpts=(path,), tasks=("val", "sciq"), wandb=False, harness="official", official_bos=True))[0])
+                model = SimpleNamespace(cfg=Config(), tokens_seen=100)
+                with patch("evals.get_device", return_value=torch.device("cpu")), patch("evals.load_scoring_model", return_value=model), patch("evals.Scorer"), \
+                        patch("evals.run_task", return_value={"bpb": 1.2, "loss": 3.7}) as ours_run, patch("harness.run_official", return_value=results) as official_run:
+                    run_eval(official)
+            self.assertEqual(official_run.call_args.args[1], ["sciq"])  # the harness gets the tasks it has ...
+            self.assertEqual([c.args[1] for c in ours_run.call_args_list], ["val"])  # ... and we score the rest
+            saved = json.loads((root / "eval" / f"{official_key}.json").read_text())["tasks"]
+            self.assertEqual(saved["sciq"]["harness"], "lm-eval 9.9")
+            self.assertEqual(saved["val"], {"bpb": 1.2, "loss": 3.7, "harness": "ours"})
+            self.assertTrue((root / "eval_official.json").is_file())
+            self.assertFalse((root / "eval.json").exists())  # our own latest evaluation is left alone
+
+
 class CachedTests(unittest.TestCase):
     def test_a_key_is_built_once_however_many_threads_ask_for_it(self):
         import time

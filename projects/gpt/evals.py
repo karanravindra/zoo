@@ -1073,7 +1073,9 @@ def summary_line(task: str, r: dict) -> str:
     for key in ("gain_bits", "base_bits", "copy_bits", "rep4", "distinct2", "looped"):
         if key in r:
             parts.append(f"{key} {r[key]:.4f}" + (f" ± {r[key + '_se']:.4f}" if key + "_se" in r else ""))
-    if "chance" in r:
+    if r.get("harness"):
+        parts.append(f"(n {r['n']:,}, {r['harness']})" if "n" in r else f"({r['harness']})")
+    elif "chance" in r:
         parts.append(f"(chance {r['chance']:.2f}, n {r['n']:,}" + (f", {r['skipped']} too long for the window" if r.get("skipped") else "") + ")")
     elif "tokens" in r:
         parts.append(f"({r['tokens']:,} tokens)")
@@ -1099,11 +1101,16 @@ def eval_identity(path: Path, cfg: EvalConfig) -> tuple[str, dict]:
         settings["classifier"] = "bf16"  # the numerics of `Scorer.fast`; --exact keeps the settings (and so the keys) of the float32 evaluations before it
         if cfg.bf16_residual:
             settings["residual"] = "bf16"  # a different numeric path: its own key, and the keys without the flag are unchanged
+    if cfg.harness == "official":
+        from harness import official_version
+
+        settings["harness"] = official_version()  # the harness release is part of the key: another version scores another way
+        settings["official_bos"] = cfg.official_bos
     key = hashlib.sha256(json.dumps([checkpoint, settings], sort_keys=True).encode()).hexdigest()
     return key, {"checkpoint_sha256": checkpoint, "settings": settings}
 
 
-def save_task(run_dir: Path, key: str, info: dict, task: str, result: dict, *, latest: bool) -> None:
+def save_task(run_dir: Path, key: str, info: dict, task: str, result: dict, *, latest: bool, latest_file: str = "eval.json") -> None:
     directory = run_dir / "eval"
     directory.mkdir(exist_ok=True)
     out = directory / f"{key}.json"
@@ -1112,7 +1119,7 @@ def save_task(run_dir: Path, key: str, info: dict, task: str, result: dict, *, l
         report["tasks"][task] = result
         write_json(out, report)
         if latest:
-            write_json(run_dir / "eval.json", report)
+            write_json(run_dir / latest_file, report)
 
 
 def log_hf_wandb(run_dir: Path, info: dict, results: dict) -> None:
@@ -1201,8 +1208,14 @@ def run_eval(cfg: EvalConfig) -> None:
         return run_hf(cfg)
     if not cfg.ckpts:
         raise SystemExit("give at least one run directory or checkpoint: `eval runs/gpt/<run id>`, or Hugging Face models with --hf")
+    official = cfg.harness == "official"
+    if official:
+        from harness import OFFICIAL, official_version, run_official
+
+        official_version()  # fails here, not after the first checkpoint is loaded, when lm-evaluation-harness is not installed
     device = get_device()
     latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
+    latest_file, wandb_prefix = ("eval_official.json", "eval_official") if official else ("eval.json", "eval")
     for path, before, key, provenance in checkpoint_identities(cfg):
         module = load_scoring_model(path, device)
         after = path.stat()
@@ -1231,17 +1244,21 @@ def run_eval(cfg: EvalConfig) -> None:
         results = {}
         saved_file = run_dir / "eval" / f"{key}.json"
         saved = json.loads(saved_file.read_text()).get("tasks", {}) if cfg.skip_saved and saved_file.exists() else {}
-        todo = [t for t in tasks if t not in saved]
+        covered = [t for t in tasks if official and t in OFFICIAL and t not in saved]  # scored by the harness, in one call; the others by us
+        todo = [t for t in tasks if t not in saved and t not in covered]
         with ThreadPoolExecutor(1) as prefetch:  # the encodings of the later tasks are built on the CPU while the GPU scores the first
             for task in todo[1:]:
                 prefetch.submit(prepare_task, sc, task, cfg)
             try:
+                official_results = run_official(sc, covered, cfg.limit, cfg.official_bos) if covered else {}
                 for task in tasks:
                     if task in saved:
                         result = saved[task]
                     else:
-                        result = run_task(sc, task, cfg)
-                        save_task(run_dir, key, info, task, result, latest=latest)
+                        result = official_results[task] if task in official_results else run_task(sc, task, cfg)
+                        if official and task not in official_results:
+                            result = {**result, "harness": "ours"}  # no official version of this task: marked, so a report says where each number came from
+                        save_task(run_dir, key, info, task, result, latest=latest, latest_file=latest_file)
                     results[task] = result
                     print(summary_line(task, result), flush=True)
             finally:
@@ -1250,7 +1267,7 @@ def run_eval(cfg: EvalConfig) -> None:
                     print(f"  wrote {run_dir / 'eval' / (key + '.json')}")
                 if results:
                     if cfg.wandb and latest:  # the same names in every run, so W&B can tabulate and plot them; a quick check (--limit ...) must not replace a full one
-                        log_wandb(run_dir, flatten("eval", results, {}), module.tokens_seen // mc.global_batch)
+                        log_wandb(run_dir, flatten(wandb_prefix, results, {}), module.tokens_seen // mc.global_batch)
         del module, sc
         torch.cuda.empty_cache()
 
