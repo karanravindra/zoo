@@ -1,9 +1,24 @@
-"""Lightning glue shared by every project: `RunConfig`, `make_trainer` (W&B + CSV + checkpoints), callbacks."""
+"""Lightning glue shared by every project: `RunConfig`, `make_trainer` (W&B + CSV + checkpoints), callbacks.
 
-from zoo.training.callbacks import EMA, ParamStatsMonitor, ThroughputMonitor
-from zoo.training.config import RunConfig
-from zoo.training.media import load_module, log_images
-from zoo.training.schedule import make_scheduler
-from zoo.training.trainer import compile_, make_trainer
+The names load on first use, so a script that only wants `RunConfig` (a project's config module, an evaluation) does not import Lightning,
+which costs seconds."""
 
-__all__ = ["EMA", "ParamStatsMonitor", "RunConfig", "ThroughputMonitor", "compile_", "load_module", "log_images", "make_scheduler", "make_trainer"]
+import importlib
+
+_EXPORTS = {
+    "EMA": "callbacks", "ParamStatsMonitor": "callbacks", "ThroughputMonitor": "callbacks",
+    "RunConfig": "config",
+    "load_module": "media", "log_images": "media",
+    "make_scheduler": "schedule",
+    "compile_": "trainer", "make_trainer": "trainer",
+}  # fmt: skip
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{_EXPORTS[name]}"), name)
+    globals()[name] = value
+    return value
