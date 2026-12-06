@@ -35,7 +35,10 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -47,12 +50,13 @@ import torch.nn.functional as F
 from config import ALL_TASKS, EvalConfig, PrepareEvalsConfig
 from data import SPECIALS, corpus_root, load_meta, load_tokenizer, raw_dir, tokens_dir, val_window_ids
 from filelock import FileLock
-from pretrain import LitGPT
+from loading import load_scoring_model
+from nll import fuse_norms, fused_rope
+from nll import nll_hits as fused_nll_hits
 from tqdm import tqdm
 
 from zoo.artifacts import write_json
 from zoo.data.text import Shards
-from zoo.training import load_module
 from zoo.utils.device import get_device
 
 LN2 = math.log(2)
@@ -106,6 +110,24 @@ DOMAIN_NAMES = ("wikipedia", "edu", "gov", "org", "com", "net", "other")
 # --- fetching ---------------------------------------------------------------------------------------------------------
 
 
+_CACHE: dict = {}
+
+
+_LOCKS: dict = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def cached(key: tuple, build):
+    """What `build()` returns, built once per process: the models of one `eval` call share the datasets and their encodings (never changed by a task). A key is built by one
+    thread at a time, so `prepare_tasks` can fill the cache while the GPU scores another task, and whoever needs a key being built waits for it."""
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        if key not in _CACHE:
+            _CACHE[key] = build()
+    return _CACHE[key]
+
+
 def hub_files(task: str, *, download: bool = False) -> list[Path]:
     """The local paths of the Hub files of `HUB_FILES` (downloaded to the HF cache first when `download`)."""
     from huggingface_hub import hf_hub_download
@@ -132,10 +154,45 @@ def read_parquet(path: Path, columns: list[str] | None = None) -> dict[str, list
     return pq.read_table(path, columns=columns).to_pydict()
 
 
+class ArrowRows:
+    """One Arrow table with the parts of a `datasets.Dataset` the evals use: `len`, iteration over the rows as dicts, `["column"]` as a list and `select(indices)`."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def __len__(self) -> int:
+        return self.table.num_rows
+
+    def __iter__(self):
+        return iter(self.table.to_pylist())
+
+    def __getitem__(self, column: str) -> list:
+        return self.table[column].to_pylist()
+
+    def select(self, indices) -> "ArrowRows":
+        return ArrowRows(self.table.take(list(indices)))
+
+
 def hf_dataset(task: str, config: str | None = None):
+    """The split of a Hugging Face dataset, read straight from the Arrow file in the `datasets` cache when exactly one is there (`load_dataset` takes 0.4-0.9 s a call, and importing `datasets` another half second, per process),
+    else through `load_dataset`."""
+    repo, cfg, split = HF_DATASETS[task] if task in HF_DATASETS else ("nyu-mll/blimp", config, "train")
+    if "+" not in split:
+        import os
+
+        import pyarrow as pa
+
+        home = os.environ.get("HF_DATASETS_CACHE") or os.path.join(os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface"), "datasets")
+        org, name = repo.split("/")
+        files = list((Path(home) / f"{org}___{name}" / (cfg or "default")).glob(f"0.0.0/*/{name}-{split}.arrow"))
+        if len(files) == 1:
+            try:
+                with pa.memory_map(str(files[0])) as source:
+                    return ArrowRows(pa.ipc.open_stream(source).read_all())
+            except (OSError, pa.ArrowException):
+                pass
     from datasets import load_dataset
 
-    repo, cfg, split = HF_DATASETS[task] if task in HF_DATASETS else ("nyu-mll/blimp", config, "train")
     return load_dataset(repo, cfg, split=split)
 
 
@@ -216,11 +273,32 @@ class Scorer:
         self.bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
         self.eot, self.bs, self.batch_tokens = self.cfg.eot_id, self.cfg.block_size, batch_tokens
         self.rows = max(256, (1 << 26) // self.cfg.vocab_size)  # rows of logits (float32) held at a time: 256 MB
+        self.fast = self.bf16  # the classifier as a bf16 tensor-core matmul and one fused pass (`nll.py`), as training's autocast computes it; float32 without CUDA bf16
+        self.classifier16: torch.Tensor | None = None
+        self.fused = False  # the norms were swapped for the fused kernel (on the first pass, once `fast` is settled)
+
+    @property
+    def ident(self) -> tuple:
+        """What its encodings depend on: models with the same tokenizer share them."""
+        return (self.cfg.tokenizer, self.cfg.vocab_size)
 
     def encode(self, text: str) -> list[int]:
+        if "<|" in text:  # every special token has it: a text without cannot hold one
+            text = self.strip_specials(text)
+        return np.asarray(self.tok.encode(text)).tolist()
+
+    def encode_many(self, texts: list[str]) -> list[list[int]]:
+        """`encode` of each text, in one call of the tokenizer (a quarter of the time for BLiMP's 67,000 sentences)."""
+        if type(self).encode is not Scorer.encode:  # a subclass with a tokenizer of its own
+            return [self.encode(t) for t in texts]
+        clean = [t if "<|" not in t else self.strip_specials(t) for t in texts]
+        return self.tok.encode_batch_list(clean, parallel=False)  # a thread pool costs more than it saves on sentences
+
+    @staticmethod
+    def strip_specials(text: str) -> str:
         for s in SPECIALS:  # as `prepare` does, so that the text of a corpus never holds a special token
             text = text.replace(s, "")
-        return np.asarray(self.tok.encode(text)).tolist()
+        return text
 
     compiled = False  # `enable_compile` was called: every forward pass is padded to one of a few shapes
     SHAPES = (128, 256, 512, 1024)  # the widths (and block_size) a compiled network is run at: one compile each, where each new shape would recompile
@@ -242,17 +320,27 @@ class Scorer:
             return t
         return next((w for w in (*self.SHAPES, self.bs) if t <= w <= self.bs), t)
 
+    fast = False  # `HFScorer` scores in float32 as before
+
     def hidden(self, ids: torch.Tensor) -> torch.Tensor:
         n, t = ids.shape
         if self.compiled:  # padded to `width` columns and to the rows a full batch of that width holds: zeros on the right and below change nothing above them (causal attention)
             w = self.width(t)
             rows = max(n, self.batch_tokens // w)
             ids = F.pad(ids, (0, w - t, 0, rows - n))
-        with torch.autocast(self.device.type, torch.bfloat16, enabled=self.bf16):
-            return self.net(ids).float()[:n, :t]
+        if self.fast and not (self.fused or self.compiled):  # compiled, inductor fuses them itself
+            fuse_norms(self.net)
+            self.fused = True
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=self.bf16), fused_rope(self.fast and not self.compiled):
+            h = self.net(ids)[:n, :t]
+        return h.to(torch.bfloat16) if self.fast else h.float()
 
     def nll_hits(self, h: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Cross-entropy (nats) and top-1 correctness of the next-token predictions of hidden states `h` (N, dim) for targets `y` (N,)."""
+        if self.fast:
+            if self.classifier16 is None:
+                self.classifier16 = self.net.classifier_weight.detach().to(torch.bfloat16)
+            return fused_nll_hits(h, self.classifier16, y)
         w = self.net.classifier_weight
         nll = torch.empty(len(y), device=h.device)
         hit = torch.empty(len(y), dtype=torch.bool, device=h.device)
@@ -272,62 +360,81 @@ class Scorer:
         if n < 1:
             raise SystemExit(f"{label}: {len(tokens)} tokens are fewer than one window of {bs + 1}")
         per = max(1, self.batch_tokens // bs)
-        nll, hit = np.empty(n * bs, np.float32), np.empty(n * bs, bool)
-        for a in tqdm(range(0, n, per), desc=label, leave=False, disable=None):
+        ids = torch.from_numpy(np.ascontiguousarray(tokens[: n * bs + 1], dtype=np.int64)).to(self.device)
+        windows = ids.unfold(0, bs + 1, bs)  # (n, bs + 1), a view: a window shares its first token with the last of the one before
+        nll, hit = torch.empty(n * bs, device=self.device), torch.empty(n * bs, dtype=torch.bool, device=self.device)
+        for a in tqdm(range(0, n, per), desc=label, leave=False, disable=None):  # nothing is copied back inside the loop, so the GPU queue stays full
             b = min(a + per, n)
-            w = torch.from_numpy(np.stack([tokens[i * bs : i * bs + bs + 1] for i in range(a, b)]).astype(np.int64)).to(self.device)
-            h = self.hidden(w[:, :-1])
-            l, k = self.nll_hits(h.flatten(0, 1), w[:, 1:].flatten())
-            nll[a * bs : b * bs], hit[a * bs : b * bs] = l.cpu().numpy(), k.cpu().numpy()
-        return nll, hit
+            w = windows[a:b]
+            nll[a * bs : b * bs], hit[a * bs : b * bs] = self.nll_hits(self.hidden(w[:, :-1]).flatten(0, 1), w[:, 1:].flatten())
+        return nll.cpu().numpy(), hit.cpu().numpy()
+
+    def plan(self, ctxs: list[list[int]], conts: list[list[int]]) -> tuple:
+        """The windows that score `conts` after `ctxs`, as numpy arrays: (items, flat tokens, window starts, window inputs, window of each target, its column, its id, window owners, targets
+        per window, first target of each window). They depend on the texts, `block_size` and the end-of-text id and not on the weights, so models that share them share the plan."""
+        bs = self.bs
+        # One window per run of targets that share a forward pass: while the full prefix fits, all of an item's targets share one; each later target needs its own shifted context.
+        seqs = [(c or [self.eot]) + k for c, k in zip(ctxs, conts)]
+        lengths = np.fromiter(map(len, seqs), np.int64, len(seqs))
+        starts = np.fromiter((len(c or [0]) for c in ctxs), np.int64, len(seqs))
+        offsets = np.cumsum(lengths) - lengths
+        flat = np.fromiter(chain.from_iterable(seqs), np.int64, int(lengths.sum()))
+        has = np.fromiter((len(k) > 0 for k in conts), bool, len(seqs))  # an empty continuation has no target
+        end = np.minimum(lengths, bs + 1)
+        first = np.flatnonzero(has & (starts < end))
+        first_rows = np.stack([first, offsets[first], offsets[first] + end[first], end[first] - starts[first], np.full(len(first), -1)])  # item, abs lo, abs hi, targets, order within the item
+        first_target = np.maximum(starts, end)
+        n_extra = np.where(has, np.maximum(lengths - first_target, 0), 0)
+        owner_x = np.repeat(np.arange(len(seqs)), n_extra)
+        target_x = np.repeat(first_target, n_extra) + np.arange(n_extra.sum()) - np.repeat(np.cumsum(n_extra) - n_extra, n_extra)  # position in the item's sequence
+        extra_rows = np.stack([owner_x, offsets[owner_x] + target_x - bs, offsets[owner_x] + target_x + 1, np.ones(len(owner_x), np.int64), target_x])
+        win = np.concatenate([first_rows, extra_rows], axis=1)
+        win = win[:, np.lexsort((win[4], win[0]))]  # an item's windows in order, as they were listed one item at a time
+        win = win[:, np.argsort(-(win[2] - win[1]), kind="stable")]  # longest first, ties in that order
+        owner, lo, hi, count = win[0], win[1], win[2], win[3]
+        n_in = hi - lo - 1  # inputs of a window
+        n_win = len(owner)
+        t_start = np.cumsum(count) - count  # its first target among all of them
+        n_tgt = int(count.sum())
+        win_of = np.repeat(np.arange(n_win), count)
+        within = np.arange(n_tgt) - t_start[win_of]
+        target_ids = flat[(hi - count)[win_of] + within]
+        target_col = (n_in - count)[win_of] + within
+        return len(seqs), flat, lo, n_in, win_of, target_col, target_ids, owner, count, t_start
+
+    def shared_plan(self, ctxs: list[list[int]], conts: list[list[int]], plan_key: tuple | None) -> tuple:
+        """`plan(ctxs, conts)`, built once per process for a `plan_key` (None: every time)."""
+        return cached(("plan", plan_key, self.bs, self.eot), lambda: self.plan(ctxs, conts)) if plan_key is not None else self.plan(ctxs, conts)
 
     @torch.inference_mode()
-    def score(self, ctxs: list[list[int]], conts: list[list[int]], label: str) -> tuple[np.ndarray, np.ndarray]:
-        """Sum continuation log-probabilities, with up to block_size preceding tokens for each target."""
+    def score(self, ctxs: list[list[int]], conts: list[list[int]], label: str, plan_key: tuple | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Sum continuation log-probabilities, with up to block_size preceding tokens for each target; and whether every target is the top-1 prediction.
+        `plan_key` (what `ctxs` and `conts` are a function of, as in `cached`) lets the models of one process share their windows."""
         if len(ctxs) != len(conts):
             raise ValueError("contexts and continuations must have the same length")
-        windows: list[tuple[int, list[int], int, int, int]] = []
-        for i, (context, continuation) in enumerate(zip(ctxs, conts)):
-            if not continuation:
-                continue
-            context = context or [self.eot]
-            seq = context + continuation
-            # Share one forward pass while the full prefix fits. Each later target needs its own shifted context.
-            start = len(context)
-            end = min(len(seq), self.bs + 1)
-            if start < end:
-                windows.append((i, seq, 0, end, end - start))
-            for target in range(max(start, end), len(seq)):
-                windows.append((i, seq, target - self.bs, target + 1, 1))
-
-        windows.sort(key=lambda window: window[3] - window[2], reverse=True)
-        lp = np.zeros(len(conts))
-        ok = np.ones(len(conts), dtype=bool)
+        bs, dev = self.bs, self.device
+        n_items, flat, lo, n_in, win_of, target_col, target_ids, owner, count, t_start = self.shared_plan(ctxs, conts, plan_key)
+        n_win = len(owner)
+        g = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)  # noqa: E731
+        flat_g, lo_g, n_in_g, win_g, col_g, y_g, owner_g = g(flat), g(lo), g(n_in), g(win_of), g(target_col), g(target_ids), g(owner[win_of])
+        lp = torch.zeros(n_items, dtype=torch.float64, device=dev)
+        miss = torch.zeros(n_items, dtype=torch.int32, device=dev)
+        cols = torch.arange(max(bs, int(n_in.max(initial=1))), device=dev)
         i = 0
-        with tqdm(total=len(windows), desc=label, leave=False, disable=None) as bar:
-            while i < len(windows):
-                _, _, lo, hi, _ = windows[i]
-                width = self.width(hi - lo - 1)  # the longest of the batch, windows being sorted by length
-                batch = windows[i : i + max(1, self.batch_tokens // width)]
-                ids = torch.zeros(len(batch), width, dtype=torch.long)
-                rows, cols, owners, targets = [], [], [], []
-                for row, (owner, seq, lo, hi, count) in enumerate(batch):
-                    end = hi - lo - 1
-                    ids[row, :end] = torch.tensor(seq[lo : hi - 1])
-                    rows.extend([row] * count)
-                    cols.extend(range(end - count, end))
-                    owners.extend([owner] * count)
-                    targets.extend(seq[hi - count : hi])
-                h = self.hidden(ids.to(self.device))
-                rows = torch.tensor(rows, device=self.device)
-                cols = torch.tensor(cols, device=self.device)
-                y = torch.tensor(targets, device=self.device)
-                nll, hit = self.nll_hits(h[rows, cols], y)
-                np.add.at(lp, owners, -nll.cpu().numpy())
-                np.logical_and.at(ok, owners, hit.cpu().numpy())
-                i += len(batch)
-                bar.update(len(batch))
-        return lp, ok
+        with tqdm(total=n_win, desc=label, leave=False, disable=None) as bar:
+            while i < n_win:
+                width = self.width(int(n_in[i]))  # the longest of the batch, windows being sorted by length
+                j = min(i + max(1, self.batch_tokens // width), n_win)
+                col = cols[:width]
+                ids = torch.where(col < n_in_g[i:j, None], flat_g[(lo_g[i:j, None] + col).clamp_(max=len(flat) - 1)], 0)
+                h = self.hidden(ids)
+                a, b = int(t_start[i]), int(t_start[j - 1] + count[j - 1])
+                nll, hit = self.nll_hits(h[win_g[a:b] - i, col_g[a:b]], y_g[a:b])
+                lp.index_add_(0, owner_g[a:b], -nll.double())
+                miss.index_add_(0, owner_g[a:b], (~hit).int())
+                bar.update(j - i)
+                i = j
+        return lp.cpu().numpy(), (miss == 0).cpu().numpy()
 
 
 def se(acc: float, n: int) -> float:
@@ -421,6 +528,10 @@ class HFScorer(Scorer):
         self.root = None  # no tokenizer of ours: synth_set's tokenizer check does not apply
         self.n_params = sum(p.numel() for p in self.model.parameters())
 
+    @property
+    def ident(self) -> tuple:
+        return ("hf", self.model_id)
+
     def encode(self, text: str) -> list[int]:
         return self.tokenizer.encode(text.replace(self.tokenizer.eos_token or "\0", ""), add_special_tokens=False)
 
@@ -458,9 +569,11 @@ def task_val(sc: Scorer, cfg: EvalConfig) -> dict:
     return report
 
 
-def text_stream(sc: Scorer, docs: list[str], limit_tokens: int) -> tuple[np.ndarray, float, float]:
+def text_stream(sc: Scorer, docs: list[str], limit_tokens: int, key: tuple | None = None) -> tuple[np.ndarray, float, float]:
     """The documents as one token stream (an end-of-text after each, as in the corpus shards), its tokens per byte, and
-    the share of the documents' bytes it covers (1 unless `limit_tokens` cuts it)."""
+    the share of the documents' bytes it covers (1 unless `limit_tokens` cuts it). With a `key` for the documents, the stream is made once per tokenizer."""
+    if key is not None:
+        return cached(("stream", sc.ident, key, limit_tokens), lambda: text_stream(sc, docs, limit_tokens))
     ids: list[int] = []
     for d in docs:
         ids += sc.encode(d) + [sc.eot]
@@ -490,9 +603,13 @@ def wikitext_detokenizer(s: str) -> str:
     return s
 
 
+def wikitext_docs() -> list[str]:
+    return cached(("wikitext",), lambda: [wikitext_detokenizer(p) for p in read_parquet(hub_file("wikitext"))["page"]])
+
+
 def task_wikitext(sc: Scorer, cfg: EvalConfig) -> dict:
-    docs = [wikitext_detokenizer(p) for p in read_parquet(hub_file("wikitext"))["page"]]
-    tokens, tpb, share = text_stream(sc, docs, cfg.limit_tokens)
+    docs = wikitext_docs()
+    tokens, tpb, share = text_stream(sc, docs, cfg.limit_tokens, ("wikitext",))
     nll, hit = sc.stream(tokens, "wikitext")
     report = stream_report(sc, nll, hit, tpb)
     n_words = sum(len(d.split()) for d in docs) * share
@@ -500,15 +617,23 @@ def task_wikitext(sc: Scorer, cfg: EvalConfig) -> dict:
     return report
 
 
-def task_pg19(sc: Scorer, cfg: EvalConfig) -> dict:
+def pg19_docs(chars: int) -> list[str]:
     docs = []
     for text in read_parquet(hub_file("pg19"))["text"]:
-        if len(text) > cfg.pg19_chars:
-            a = (len(text) - cfg.pg19_chars) // 2
+        if len(text) > chars:
+            a = (len(text) - chars) // 2
             a = text.find(" ", a) + 1 or a  # start at a word
-            text = text[a : a + cfg.pg19_chars]
+            text = text[a : a + chars]
         docs.append(text)
-    tokens, tpb, _ = text_stream(sc, docs, cfg.limit_tokens)
+    return docs
+
+
+def pg19_stream(sc: Scorer, cfg: EvalConfig):
+    return text_stream(sc, cached(("pg19", cfg.pg19_chars), lambda: pg19_docs(cfg.pg19_chars)), cfg.limit_tokens, ("pg19", cfg.pg19_chars))
+
+
+def task_pg19(sc: Scorer, cfg: EvalConfig) -> dict:
+    tokens, tpb, _ = pg19_stream(sc, cfg)
     nll, hit = sc.stream(tokens, "pg19")
     return stream_report(sc, nll, hit, tpb)
 
@@ -623,9 +748,10 @@ def load_mc(task: str, limit: int) -> list[tuple[str, list[str], int, str]]:
     return items[:limit] if limit else items
 
 
-def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
+def mc_encoded(sc: Scorer, task: str, limit: int) -> tuple[list, list, list, list, int]:
+    """The items of a multiple-choice task that fit the window, and their contexts, continuations and answer sizes, encoded by `sc`'s tokenizer."""
     ctxs, conts, nbytes, items, skipped = [], [], [], [], 0
-    for item in load_mc(task, cfg.limit):
+    for item in cached(("mc", task, limit), lambda: load_mc(task, limit)):
         prompt, answers, _, _ = item
         prompts = prompt if isinstance(prompt, list) else [prompt] * len(answers)  # Winogrande: a context per answer
         lead = " " if prompts[0] else ""  # a sentence scored from the end-of-text token alone (LAMA) starts as a document does
@@ -639,7 +765,12 @@ def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
             ctxs.append(c)
             conts.append(k)
             nbytes.append(len((lead + a).encode("utf-8")))
-    lp, _ = sc.score(ctxs, conts, task)
+    return ctxs, conts, nbytes, items, skipped
+
+
+def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
+    ctxs, conts, nbytes, items, skipped = cached(("mc_encoded", task, sc.ident, cfg.limit), lambda: mc_encoded(sc, task, cfg.limit))
+    lp, _ = sc.score(ctxs, conts, task, ("mc_encoded", task, sc.ident, cfg.limit))
     nbytes = np.array(nbytes, dtype=float)
     hits, hits_norm, gold_nll, gold_bytes, chance = [], [], 0.0, 0.0, 0.0
     by_group: dict[str, list[bool]] = defaultdict(list)
@@ -661,16 +792,58 @@ def task_mc(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
     return report
 
 
-def task_blimp(sc: Scorer, cfg: EvalConfig) -> dict:
+BLIMP_COLUMNS = ["sentence_good", "sentence_bad", "linguistics_term", "UID"]
+
+
+def blimp_pairs_cached(limit: int) -> list[tuple[str, str, str, str]] | None:
+    """The BLiMP pairs read straight from the Arrow files of the `datasets` cache (67 `load_dataset` calls take 2 s, and importing it another), or None
+    unless every paradigm has exactly one cached copy."""
+    import os
+
+    import pyarrow as pa
+
+    home = os.environ.get("HF_DATASETS_CACHE") or os.path.join(os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface"), "datasets")
+    root = Path(home) / "nyu-mll___blimp"
     pairs: list[tuple[str, str, str, str]] = []
+    for name in BLIMP:
+        files = list(root.glob(f"{name}/0.0.0/*/blimp-train.arrow"))
+        if len(files) != 1:
+            return None
+        try:
+            with pa.memory_map(str(files[0])) as source:
+                table = pa.ipc.open_stream(source).read_all()
+            cols = table.slice(0, min(limit, table.num_rows) if limit else table.num_rows).select(BLIMP_COLUMNS).to_pydict()
+        except (OSError, pa.ArrowException, KeyError):
+            return None
+        pairs += zip(*(cols[c] for c in BLIMP_COLUMNS))
+    return pairs
+
+
+def blimp_pairs(limit: int) -> list[tuple[str, str, str, str]]:
+    pairs = blimp_pairs_cached(limit)
+    if pairs is not None:
+        return pairs
+    pairs = []
     for name in tqdm(BLIMP, desc="blimp: load", leave=False, disable=None):
         ds = hf_dataset("blimp", name)
-        ds = ds.select(range(min(cfg.limit, len(ds)))) if cfg.limit else ds
+        ds = ds.select(range(min(limit, len(ds)))) if limit else ds
         pairs += [(r["sentence_good"], r["sentence_bad"], r["linguistics_term"], r["UID"]) for r in ds]
-    ctxs, conts = [[sc.eot]] * (2 * len(pairs)), []
-    for good, bad, _, _ in pairs:
-        conts += [sc.encode(good), sc.encode(bad)]
-    lp, _ = sc.score(ctxs, conts, "blimp")
+    return pairs
+
+
+def blimp_encoded(sc: Scorer, pairs: list) -> list[list[int]]:
+    return sc.encode_many([text for good, bad, _, _ in pairs for text in (good, bad)])  # good, bad, good, bad, ...
+
+
+def blimp_data(sc: Scorer, cfg: EvalConfig):
+    pairs = cached(("blimp", cfg.limit), lambda: blimp_pairs(cfg.limit))
+    return pairs, cached(("blimp_encoded", sc.ident, cfg.limit), lambda: blimp_encoded(sc, pairs))
+
+
+def task_blimp(sc: Scorer, cfg: EvalConfig) -> dict:
+    pairs, conts = blimp_data(sc, cfg)
+    ctxs = [[sc.eot]] * len(conts)
+    lp, _ = sc.score(ctxs, conts, "blimp", ("blimp_encoded", sc.ident, cfg.limit))
     ok = lp[0::2] > lp[1::2]  # a tie is a miss
     groups: dict[str, dict[str, list[bool]]] = {"terms": defaultdict(list), "paradigms": defaultdict(list)}
     for (_, _, term, uid), o in zip(pairs, ok):
@@ -683,15 +856,23 @@ def task_blimp(sc: Scorer, cfg: EvalConfig) -> dict:
     return report
 
 
-def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
-    ds = hf_dataset("lambada")
-    texts = ds["text"][: cfg.limit] if cfg.limit else ds["text"]
+def lambada_encoded(sc: Scorer, texts: list[str]) -> tuple[list, list]:
     ctxs, conts = [], []
     for t in texts:
         head, _, word = t.rpartition(" ")
         ctxs.append([sc.eot] + sc.encode(head))
         conts.append(sc.encode(" " + word))
-    lp, ok = sc.score(ctxs, conts, "lambada")
+    return ctxs, conts
+
+
+def lambada_data(sc: Scorer, cfg: EvalConfig):
+    texts = cached(("lambada", cfg.limit), lambda: (lambda t: t[: cfg.limit] if cfg.limit else t)(hf_dataset("lambada")["text"]))
+    return (texts, *cached(("lambada_encoded", sc.ident, cfg.limit), lambda: lambada_encoded(sc, texts)))
+
+
+def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
+    texts, ctxs, conts = lambada_data(sc, cfg)
+    lp, ok = sc.score(ctxs, conts, "lambada", ("lambada_encoded", sc.ident, cfg.limit))
     acc = float(ok.mean())
     return {"n": len(texts), "acc": acc, "acc_se": se(acc, len(texts)), "ppl": float(np.exp(-lp.mean())), "loss": float(-lp.mean())}
 
@@ -825,6 +1006,27 @@ def task_synth_loop(sc: Scorer, cfg: EvalConfig) -> dict:
 # --- running ----------------------------------------------------------------------------------------------------------
 
 
+def prepare_task(sc: Scorer, task: str, cfg: EvalConfig) -> None:
+    """Builds into the cache the texts, encodings and datasets `run_task` will ask for, without touching the GPU. A failure is left for `run_task` to meet and report."""
+    try:
+        match task:
+            case "wikitext":
+                text_stream(sc, wikitext_docs(), cfg.limit_tokens, ("wikitext",))
+            case "pg19":
+                pg19_stream(sc, cfg)
+            case "blimp":
+                conts = blimp_data(sc, cfg)[1]
+                sc.shared_plan([[sc.eot]] * len(conts), conts, ("blimp_encoded", sc.ident, cfg.limit))
+            case "lambada":
+                _, ctxs, conts = lambada_data(sc, cfg)
+                sc.shared_plan(ctxs, conts, ("lambada_encoded", sc.ident, cfg.limit))
+            case "arc_easy" | "arc_challenge" | "mmlu" | "lama" | "story_cloze" | "hellaswag" | "piqa" | "sciq" | "copa" | "winogrande" | "cbt_cn" | "cbt_ne":
+                ctxs, conts, *_ = cached(("mc_encoded", task, sc.ident, cfg.limit), lambda: mc_encoded(sc, task, cfg.limit))
+                sc.shared_plan(ctxs, conts, ("mc_encoded", task, sc.ident, cfg.limit))
+    except Exception:
+        pass
+
+
 def run_task(sc: Scorer, task: str, cfg: EvalConfig) -> dict:
     match task:
         case "val":
@@ -893,6 +1095,10 @@ def eval_identity(path: Path, cfg: EvalConfig) -> tuple[str, dict]:
         "pg19_chars": cfg.pg19_chars,
         "batch_tokens": cfg.batch_tokens,
     }
+    if not cfg.exact:
+        settings["classifier"] = "bf16"  # the numerics of `Scorer.fast`; --exact keeps the settings (and so the keys) of the float32 evaluations before it
+        if cfg.bf16_residual:
+            settings["residual"] = "bf16"  # a different numeric path: its own key, and the keys without the flag are unchanged
     key = hashlib.sha256(json.dumps([checkpoint, settings], sort_keys=True).encode()).hexdigest()
     return key, {"checkpoint_sha256": checkpoint, "settings": settings}
 
@@ -973,6 +1179,23 @@ def run_hf(cfg: EvalConfig) -> None:
         torch.cuda.empty_cache()
 
 
+def checkpoint_identities(cfg: EvalConfig):
+    """For each checkpoint in turn: its resolved path, its `stat` from before it was read, and its results key and provenance. The next one is hashed on a thread while the
+    caller scores the current (`hashlib` releases the GIL), so only the first hash is waited for. A missing file raises when its turn comes, as it did in the plain loop."""
+
+    def identify(raw):
+        path = resolve_ckpt(raw).resolve(strict=True)
+        before = path.stat()  # the caller compares it with the stat after loading: the file must not change from before the hash to after the load
+        return (path, before, *eval_identity(path, cfg))
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(identify, cfg.ckpts[0]) if cfg.ckpts else None
+        for i in range(len(cfg.ckpts)):
+            current = pending
+            pending = pool.submit(identify, cfg.ckpts[i + 1]) if i + 1 < len(cfg.ckpts) else None
+            yield current.result()
+
+
 def run_eval(cfg: EvalConfig) -> None:
     if cfg.hf:
         return run_hf(cfg)
@@ -980,11 +1203,8 @@ def run_eval(cfg: EvalConfig) -> None:
         raise SystemExit("give at least one run directory or checkpoint: `eval runs/gpt/<run id>`, or Hugging Face models with --hf")
     device = get_device()
     latest = not cfg.limit and not cfg.limit_tokens and cfg.pg19_chars == EvalConfig.pg19_chars
-    for path in map(resolve_ckpt, cfg.ckpts):
-        path = path.resolve(strict=True)
-        before = path.stat()
-        key, provenance = eval_identity(path, cfg)
-        module = load_module(LitGPT, path, map_location=device).to(device)
+    for path, before, key, provenance in checkpoint_identities(cfg):
+        module = load_scoring_model(path, device)
         after = path.stat()
         if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
@@ -998,6 +1218,9 @@ def run_eval(cfg: EvalConfig) -> None:
         run_dir = path.parent.parent if path.parent.name == "checkpoints" else path.parent
         print(f"{run_dir.name}: {mc.n_layers} layers x {mc.dim}, {mc.n_params / 1e6:.2f}M parameters ({mc.n_params_body / 1e6:.2f}M outside the embedding), {module.tokens_seen:,} tokens, {mc.tokenizer}-{mc.vocab_size} on {mc.mix}; tasks {', '.join(tasks)}")
         sc = Scorer(module, cfg.batch_tokens)
+        sc.fast = sc.fast and not cfg.exact
+        if cfg.bf16_residual and sc.fast:  # the embedding's bf16 output starts the stream in bf16, as the fused norms and sublayers already work in it
+            next(m for m in sc.net.modules() if isinstance(m, torch.nn.Embedding)).register_forward_hook(lambda m, i, o: o.to(torch.bfloat16))
         if cfg.compile:
             sc.enable_compile()
         info = {
@@ -1006,17 +1229,28 @@ def run_eval(cfg: EvalConfig) -> None:
             "flops": module.tokens_seen * mc.train_flops_per_token,
         }
         results = {}
-        try:
-            for task in tasks:
-                result = run_task(sc, task, cfg)
-                save_task(run_dir, key, info, task, result, latest=latest)
-                results[task] = result
-                print(summary_line(task, result), flush=True)
-        finally:
-            if results:
-                print(f"  wrote {run_dir / 'eval' / (key + '.json')}")
-                if cfg.wandb and latest:  # the same names in every run, so W&B can tabulate and plot them; a quick check (--limit ...) must not replace a full one
-                    log_wandb(run_dir, flatten("eval", results, {}), module.tokens_seen // mc.global_batch)
+        saved_file = run_dir / "eval" / f"{key}.json"
+        saved = json.loads(saved_file.read_text()).get("tasks", {}) if cfg.skip_saved and saved_file.exists() else {}
+        todo = [t for t in tasks if t not in saved]
+        with ThreadPoolExecutor(1) as prefetch:  # the encodings of the later tasks are built on the CPU while the GPU scores the first
+            for task in todo[1:]:
+                prefetch.submit(prepare_task, sc, task, cfg)
+            try:
+                for task in tasks:
+                    if task in saved:
+                        result = saved[task]
+                    else:
+                        result = run_task(sc, task, cfg)
+                        save_task(run_dir, key, info, task, result, latest=latest)
+                    results[task] = result
+                    print(summary_line(task, result), flush=True)
+            finally:
+                prefetch.shutdown(wait=False, cancel_futures=True)
+                if any(t not in saved for t in results):
+                    print(f"  wrote {run_dir / 'eval' / (key + '.json')}")
+                if results:
+                    if cfg.wandb and latest:  # the same names in every run, so W&B can tabulate and plot them; a quick check (--limit ...) must not replace a full one
+                        log_wandb(run_dir, flatten("eval", results, {}), module.tokens_seen // mc.global_batch)
         del module, sc
         torch.cuda.empty_cache()
 

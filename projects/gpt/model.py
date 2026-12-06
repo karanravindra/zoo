@@ -20,7 +20,6 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 
 from config import Config
 
@@ -75,12 +74,14 @@ class Attention(nn.Module):
                 k, v = torch.cat([cache["k"], k], dim=2), torch.cat([cache["v"], v], dim=2)
             cache["k"], cache["v"] = k, v
 
-        if isinstance(mask, BlockMask):
-            y = flex_attention(q, k, v, block_mask=mask)
-        elif mask is not None:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        else:
+        if mask is None:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=not primed)
+        elif isinstance(mask, torch.Tensor):
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        else:  # a BlockMask
+            from torch.nn.attention.flex_attention import flex_attention
+
+            y = flex_attention(q, k, v, block_mask=mask)
         return self.wo(y.transpose(1, 2).reshape(b, t, -1))
 
 
@@ -113,8 +114,13 @@ class Experts(nn.Module):
     padded to `GROUP_ALIGN` rows in a buffer of static size, so there is no host sync and it compiles), or a loop of one
     matmul per expert."""
 
+    loop_disabled = False
+
     def __init__(self, cfg: Config):
         super().__init__()
+        if not Experts.loop_disabled:  # `torch.compiler.disable` imports torch._dynamo, a second of startup that a dense model never needs; a model with experts gets it here, before it can be compiled
+            Experts.loop = torch.compiler.disable(Experts.loop)  # the split sizes change every batch: compiled, it would recompile each time; this way it is an eager island in the compiled model
+            Experts.loop_disabled = True
         self.impl = cfg.moe_impl
         e, d, h = cfg.moe_experts, cfg.dim, cfg.moe_hidden
         self.w1 = nn.Parameter(torch.empty(e, h, d))  # gate
@@ -128,7 +134,6 @@ class Experts(nn.Module):
         grouped = self.impl == "grouped" or (self.impl == "auto" and x.device.type == "cuda" and compute_dtype(x) == torch.bfloat16)
         return self.grouped(x, expert, counts) if grouped else self.loop(x, counts)
 
-    @torch.compiler.disable  # the split sizes change every batch: compiled, it would recompile each time; this way it is an eager island in the compiled model
     def loop(self, x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         out = []
         for e, rows in enumerate(x.split(counts.tolist())):  # an expert that got no token multiplies zero rows
@@ -252,6 +257,8 @@ class Llama(nn.Module):
 
         b, t = idx.shape
         if idx.device.type == "cuda":
+            from torch.nn.attention.flex_attention import create_block_mask
+
             return create_block_mask(mask_mod, b, 1, t, t, device=idx.device)
         rows, pos = torch.arange(b, device=idx.device), torch.arange(t, device=idx.device)
         return mask_mod(rows[:, None, None], 0, pos[None, :, None], pos[None, None, :])[:, None]

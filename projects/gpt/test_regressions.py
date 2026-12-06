@@ -1,12 +1,14 @@
 import json
-import lightning as L
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import lightning as L
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -68,6 +70,36 @@ class GPTTests(unittest.TestCase):
         np.testing.assert_array_equal(lp, expected_lp)
         np.testing.assert_array_equal(ok, expected_ok)
 
+    def test_a_shared_plan_gives_the_scores_of_a_fresh_one_and_is_built_once(self):
+        cfg = Config(vocab_size=32, dim=16, head_dim=8, n_layers=2, block_size=16, eot_id=1)
+        torch.manual_seed(0)
+        gen = np.random.default_rng(1)
+        contexts = [gen.integers(2, 32, n).tolist() for n in (3, 9, 1, 14, 5)]
+        continuations = [gen.integers(2, 32, n).tolist() for n in (4, 2, 20, 1, 6)]
+        built = []
+        original = Scorer.plan
+
+        def counting(self, ctxs, conts):
+            built.append(1)
+            return original(self, ctxs, conts)
+
+        scorers = []
+        for _ in range(2):  # two models of one tokenizer: the weights differ, the texts do not
+            sc = Scorer.__new__(Scorer)
+            sc.net, sc.bs, sc.eot, sc.batch_tokens, sc.device, sc.bf16, sc.rows = Llama(cfg).eval(), 16, 1, 40, torch.device("cpu"), False, 256
+            scorers.append(sc)
+        with patch.dict(evals._CACHE, clear=True), patch.object(Scorer, "plan", counting):
+            fresh = [sc.score(contexts, continuations, "fresh") for sc in scorers]  # no key: planned every time
+            self.assertEqual(len(built), 2)
+            shared = [sc.score(contexts, continuations, "shared", ("texts", 1)) for sc in scorers]
+            self.assertEqual(len(built), 3)  # once for both
+            other = scorers[0].score(contexts, continuations, "other", ("texts", 2))  # another key, another plan
+            self.assertEqual(len(built), 4)
+        for (lp, ok), (lp2, ok2) in zip(fresh, shared):
+            np.testing.assert_array_equal(lp, lp2)
+            np.testing.assert_array_equal(ok, ok2)
+        np.testing.assert_array_equal(other[0], fresh[0][0])
+
     def test_padding_passes_to_a_few_shapes_leaves_the_scores_unchanged(self):
         cfg = Config(vocab_size=32, dim=16, head_dim=8, n_layers=2, block_size=16, eot_id=1, doc_mask=True, window=4, global_layers="1")
         torch.manual_seed(0)
@@ -117,8 +149,7 @@ class GPTTests(unittest.TestCase):
             cfg = EvalConfig(ckpts=(path,), tasks=("val", "piqa"), wandb=False)
             key, _ = eval_identity(path, cfg)
             model = SimpleNamespace(cfg=Config(), tokens_seen=100)
-            model.to = lambda _: model
-            with patch("evals.get_device", return_value=torch.device("cpu")), patch("evals.load_module", return_value=model), \
+            with patch("evals.get_device", return_value=torch.device("cpu")), patch("evals.load_scoring_model", return_value=model), \
                     patch("evals.Scorer"), patch("evals.run_task", side_effect=[{"acc": 0.7}, RuntimeError("failed task")]):
                 with self.assertRaisesRegex(RuntimeError, "failed task"):
                     run_eval(cfg)
@@ -138,6 +169,24 @@ class GPTTests(unittest.TestCase):
             save_task(root, other, info, "piqa", {"acc": 0.4}, latest=True)
             self.assertEqual(json.loads(latest.read_text())["tasks"], {"piqa": {"acc": 0.4}})
             self.assertTrue((root / "eval" / f"{key}.json").is_file())
+
+    def test_skip_saved_scores_only_the_tasks_without_a_saved_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "first.ckpt"
+            path.write_bytes(b"first checkpoint")
+            cfg = EvalConfig(ckpts=(path,), tasks=("val", "piqa"), wandb=False)
+            key, info = eval_identity(path, cfg)
+            save_task(root, key, info, "val", {"acc": 0.7}, latest=True)
+            model = SimpleNamespace(cfg=Config(), tokens_seen=100)
+            for skip, expected in ((True, ["piqa"]), (False, ["val", "piqa"])):
+                cfg.skip_saved = skip
+                scored = []
+                with patch("evals.get_device", return_value=torch.device("cpu")), patch("evals.load_scoring_model", return_value=model), patch("evals.Scorer"), \
+                        patch("evals.run_task", side_effect=lambda sc, task, cfg: scored.append(task) or {"acc": 0.5}):
+                    run_eval(cfg)
+                self.assertEqual(scored, expected)
+            self.assertEqual(json.loads((root / "eval" / f"{key}.json").read_text())["tasks"], {"val": {"acc": 0.5}, "piqa": {"acc": 0.5}})  # the second run re-scored val
 
     def test_truncated_bpe_is_the_tokenizer_that_training_at_that_size_makes(self):
         text = "\n".join(f"the quick brown fox {i % 7} jumps over {i % 13} lazy dogs while a cat watches the {i % 5} birds" for i in range(400))
@@ -236,18 +285,19 @@ class GPTTests(unittest.TestCase):
     def test_task_mc_scores_a_context_per_answer_and_no_space_after_an_empty_prompt(self):
         class Fake:
             eot, bs = 0, 64
+            ident = ("fake",)
             seen = []
 
             def encode(self, text):
                 return [ord(c) % 50 + 1 for c in text]
 
-            def score(self, ctxs, conts, label):
+            def score(self, ctxs, conts, label, plan_key=None):
                 self.seen = list(zip(ctxs, conts))
                 return np.array([-1.0, -3.0, -2.0, -2.5]), np.zeros(4, dtype=bool)
 
         sc = Fake()
         items = [(["ab", "cd"], ["x", "x"], 0, ""), ("", ["ef", "gh"], 1, "R")]
-        with patch("evals.load_mc", return_value=items):
+        with patch("evals.load_mc", return_value=items), patch.dict(evals._CACHE, clear=True):  # the datasets and encodings are cached for the whole process
             result = task_mc(sc, "winogrande", EvalConfig(ckpts=()))
         (c0, k0), (c1, k1), (c2, k2), (c3, k3) = sc.seen
         self.assertEqual((c0, c1), ([0] + sc.encode("ab"), [0] + sc.encode("cd")))
@@ -525,6 +575,190 @@ class GPTTests(unittest.TestCase):
             Config(**(dense.__dict__ | {"max_flops": 1e12}))  # both budgets set
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "the scoring kernels are Triton")
+class ScoringKernelTests(unittest.TestCase):
+    def test_nll_hits_match_the_float32_reference(self):
+        from nll import nll_hits, nll_hits_unfused
+
+        g = torch.Generator(device="cuda").manual_seed(0)
+        for rows, dim, vocab in ((600, 48, 1000), (129, 130, 777), (2049, 64, 4096)):  # sizes that are not multiples of the tiles, a dim of 130, several row chunks for the unfused path
+            h = torch.randn(rows, dim, device="cuda", generator=g).to(torch.bfloat16)
+            w = torch.randn(vocab, dim, device="cuda", generator=g).to(torch.bfloat16)
+            y = torch.randint(0, vocab, (rows,), device="cuda", generator=g)
+            logits = h.float() @ w.float().T
+            ref_nll, ref_hit = F.cross_entropy(logits, y, reduction="none"), logits.argmax(-1) == y
+            for nll, hit in (nll_hits(h, w, y), nll_hits_unfused(h, w, y, max_logits=1 << 14)):
+                torch.testing.assert_close(nll, ref_nll, atol=2e-3, rtol=0)
+                self.assertTrue(torch.equal(hit, ref_hit))
+
+    def test_nll_hit_is_the_first_index_of_a_tied_maximum(self):
+        from nll import nll_hits
+
+        h = torch.ones(5, 16, device="cuda", dtype=torch.bfloat16)
+        w = torch.zeros(300, 16, device="cuda", dtype=torch.bfloat16)  # every class has the same logit: the first index, 0, is the prediction, across several tiles of classes
+        y = torch.tensor([0, 1, 127, 128, 299], device="cuda")
+        nll, hit = nll_hits(h, w, y)
+        self.assertEqual(hit.tolist(), [True, False, False, False, False])
+        torch.testing.assert_close(nll, torch.full((5,), math.log(300), device="cuda"), atol=1e-5, rtol=0)
+
+    def test_fused_rope_is_bit_identical_and_restores_the_eager_function(self):
+        import model
+        from nll import fused_rope, rope_bf16
+
+        eager = model.apply_rope
+        cos, sin = (t.cuda()[:37] for t in model.rope_tables(32, 64, 10000.0))
+        x = (torch.randn(3, 37, 5, 32, device="cuda") * 3).to(torch.bfloat16).transpose(1, 2)  # the attention's layout: a transposed view
+        self.assertTrue(torch.equal(rope_bf16(x, cos, sin), eager(x, cos, sin)))
+        self.assertTrue(torch.equal(rope_bf16(x.contiguous(), cos, sin), eager(x.contiguous(), cos, sin)))
+        x32 = x.float()  # not bf16: the eager function
+        self.assertTrue(torch.equal(rope_bf16(x32, cos, sin), eager(x32, cos, sin)))
+        with fused_rope():
+            self.assertIs(model.apply_rope, rope_bf16)
+        self.assertIs(model.apply_rope, eager)
+
+    def test_fused_swiglu_matches_the_two_matmuls_and_the_product(self):
+        from nll import swiglu_bf16
+
+        g = torch.Generator(device="cuda").manual_seed(0)
+
+        def case(rows, dim, hidden):
+            x = torch.randn(rows, dim, device="cuda", generator=g).to(torch.bfloat16)
+            w1 = (torch.randn(hidden, dim, device="cuda", generator=g) * 0.2).to(torch.bfloat16)
+            w3 = (torch.randn(hidden, dim, device="cuda", generator=g) * 0.2).to(torch.bfloat16)
+            return x, w1, w3, F.silu(F.linear(x, w1)) * F.linear(x, w3), F.silu(x.float() @ w1.float().T) * (x.float() @ w3.float().T)
+
+        for rows, dim, hidden in ((387, 48, 128), (1000, 64, 192), (257, 128, 96)):  # a hidden size is a multiple of `multiple_of` (32); rows and dim need not fit the tiles
+            x, w1, w3, ref, _ = case(rows, dim, hidden)
+            self.assertTrue(torch.equal(swiglu_bf16(x, w1, w3), ref))  # the same bf16 values as the matmuls and the product give
+        x, w1, w3, ref, exact = case(257, 130, 33)  # a hidden size cuBLAS does not align: it takes another kernel, so only the float32 result is the yardstick
+        torch.testing.assert_close(swiglu_bf16(x, w1, w3).float(), exact, atol=0.03 * exact.abs().max().item(), rtol=0)
+        self.assertEqual(swiglu_bf16(x.reshape(1, 257, 130), w1, w3).shape, (1, 257, 33))
+
+    def test_add_rmsnorm_matches_the_eager_add_and_norm(self):
+        from model import RMSNorm
+        from nll import add_rmsnorm_bf16
+
+        norm = RMSNorm(48, 1e-5).cuda()  # 48: not a power of two
+        norm.weight.data.uniform_(0.5, 1.5)
+        for x_dtype in (torch.float32, torch.bfloat16):  # the fp32 residual stream of autocast, and a bf16 one
+            x = (torch.randn(7, 11, 48, device="cuda") * 3).to(x_dtype)
+            h = torch.randn(7, 11, 48, device="cuda").to(torch.bfloat16)
+            total, out = add_rmsnorm_bf16(x, h, norm.weight, norm.eps)
+            ref_total = x + h
+            self.assertEqual(total.dtype, ref_total.dtype)
+            self.assertTrue(torch.equal(total, ref_total))  # the sum is exact: both add in float32 and round to the dtype of the result
+            ref = norm(ref_total).to(torch.bfloat16)  # what an autocast linear receives
+            self.assertLess((out.float() - ref.float()).abs().max().item(), 0.05 * ref.float().abs().max().item())
+
+    def test_fused_norms_match_the_eager_ones_under_autocast(self):
+        from nll import fuse_norms
+
+        cfg = Config(vocab_size=64, dim=48, head_dim=16, n_layers=3, block_size=32, eot_id=1)  # 48: not a power of two
+        net = Llama(cfg).cuda().eval()
+        for norm in [net.norm] + [n for b in net.blocks for n in (b.attn_norm, b.mlp_norm)]:
+            norm.weight.data.uniform_(0.5, 1.5)
+        ids = torch.randint(0, 64, (4, 32), device="cuda")
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            ref = net(ids).float()
+            fuse_norms(net)
+            out = net(ids).float()
+        self.assertEqual(out.shape, ref.shape)
+        self.assertLess((out - ref).abs().max().item(), 0.1 * ref.abs().max().item())
+        self.assertLess((out - ref).abs().mean().item(), 0.01 * ref.abs().mean().item())
+
+
+class HfDatasetTests(unittest.TestCase):
+    def test_a_cached_arrow_file_reads_as_the_rows_of_a_dataset_without_importing_datasets(self):
+        import os
+
+        import pyarrow as pa
+
+        with tempfile.TemporaryDirectory() as home:
+            folder = Path(home) / "org___toy" / "default" / "0.0.0" / "abc123"
+            folder.mkdir(parents=True)
+            table = pa.table({"text": ["a", "b", "c", "d"], "label": [0, 1, 2, 3], "nested": [{"x": [1]}, {"x": [2]}, {"x": [3]}, {"x": [4]}]})
+            with pa.OSFile(str(folder / "toy-test.arrow"), "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+                writer.write_table(table)
+            with patch.dict(os.environ, {"HF_DATASETS_CACHE": home}), patch.dict(evals.HF_DATASETS, {"toy": ("org/toy", None, "test")}):
+                ds = evals.hf_dataset("toy")
+        self.assertIsInstance(ds, evals.ArrowRows)
+        self.assertEqual(len(ds), 4)
+        self.assertEqual(ds["text"], ["a", "b", "c", "d"])
+        self.assertEqual(list(ds)[2], {"text": "c", "label": 2, "nested": {"x": [3]}})
+        self.assertEqual([r["label"] for r in ds.select(range(2))], [0, 1])
+        self.assertEqual([r["label"] for r in ds.select([3, 0])], [3, 0])
+
+
+class CachedTests(unittest.TestCase):
+    def test_a_key_is_built_once_however_many_threads_ask_for_it(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        built = []
+
+        def build():
+            time.sleep(0.05)
+            built.append(1)
+            return object()
+
+        key = ("test-built-once",)
+        try:
+            with ThreadPoolExecutor(4) as pool:
+                values = list(pool.map(lambda _: evals.cached(key, build), range(4)))
+        finally:
+            evals._CACHE.pop(key, None)
+        self.assertEqual(len(built), 1)
+        self.assertTrue(all(v is values[0] for v in values))
+
+    def test_a_bf16_residual_has_its_own_results_key_and_leaves_the_others_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.ckpt"
+            path.write_bytes(b"checkpoint")
+            plain, info = eval_identity(path, EvalConfig(ckpts=(path,), wandb=False))
+            flagged, flagged_info = eval_identity(path, EvalConfig(ckpts=(path,), wandb=False, bf16_residual=True))
+            exact, _ = eval_identity(path, EvalConfig(ckpts=(path,), wandb=False, exact=True))
+            exact_flagged, _ = eval_identity(path, EvalConfig(ckpts=(path,), wandb=False, exact=True, bf16_residual=True))
+        self.assertNotIn("residual", info["settings"])
+        self.assertEqual(flagged_info["settings"]["residual"], "bf16")
+        self.assertNotEqual(plain, flagged)
+        self.assertEqual(exact, exact_flagged)  # the float32 path has no bf16 residual to flag
+
+    def test_prepare_task_leaves_a_failure_for_the_task_to_report(self):
+        cfg = EvalConfig(quick=True, wandb=False)
+        with patch.object(evals, "wikitext_docs", side_effect=RuntimeError("no data")):
+            evals.prepare_task(SimpleNamespace(ident="x"), "wikitext", cfg)  # raises nothing: the scoring thread meets the same error itself
+
+
+class EncodeManyTests(unittest.TestCase):
+    def test_encode_many_is_encode_of_each_text(self):
+        class Tok:
+            def encode(self, text):
+                return np.array([ord(c) for c in text], dtype=np.uint32)
+
+            def encode_batch_list(self, texts, parallel=None):
+                return [[ord(c) for c in t] for t in texts]
+
+        sc = Scorer.__new__(Scorer)
+        sc.tok = Tok()
+        texts = ["plain text", "", "has <|endoftext|> inside", "<|im_start|>chat<|im_end|>", "<|not special|> stays", "<|endof<|im_end|>text|>"]
+        self.assertEqual(sc.encode_many(texts), [sc.encode(t) for t in texts])
+        self.assertTrue(all(isinstance(i, int) for i in sc.encode_many(texts)[0]))
+
+        class Sub(Scorer):  # a scorer with its own tokenizer (the HF models) keeps its own `encode`
+            def encode(self, text):
+                return [len(text)]
+
+        self.assertEqual(Sub.__new__(Sub).encode_many(["ab", "abc"]), [[2], [3]])
+
+
+class ImportCostTests(unittest.TestCase):
+    def test_the_scoring_and_cli_modules_do_not_import_the_heavy_packages(self):
+        """`eval` is run once per training run, so its startup counts: Lightning (seconds), and torch._dynamo with torchvision and the distributed package behind it (a second) load only when used."""
+        code = "import sys, cli, evals, loading, nll; print(sorted(m for m in ('lightning', 'torchvision', 'torch._dynamo', 'torch.distributed.fsdp', 'torchinfo', 'wandb') if m in sys.modules))"
+        out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent, capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+        self.assertEqual(out, "[]")
+
+
 class ValScheduleTests(unittest.TestCase):
     def cfg(self, **kw) -> Config:
         return Config(**({"vocab_size": 32, "dim": 16, "head_dim": 8, "n_layers": 2, "block_size": 16, "eot_id": 1, "multiple_of": 8, "val_every": 10, "val_growth": 0.5, "max_steps": 100} | kw))
@@ -630,7 +864,7 @@ class SynthTests(unittest.TestCase):
         def encode(self, text):
             return list(text.encode("utf-8"))
 
-        def score(self, ctxs, conts, label):
+        def score(self, ctxs, conts, label, plan_key=None):
             return self._score(ctxs, conts)
 
     @staticmethod

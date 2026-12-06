@@ -7,11 +7,10 @@ import sys
 from pathlib import Path
 
 import gigatoken as gt
-import lightning as L
 import numpy as np
 import torch
 from config import VAL_ALIGN, Config
-from torch.utils.data import DataLoader, Dataset, Sampler, Subset
+from torch.utils.data import Dataset, Sampler
 
 from zoo.artifacts import current_build
 from zoo.data.text import Shards
@@ -168,33 +167,3 @@ class MixWindows(Dataset):
         """The fraction of the plan from each source (the mix's weights, up to rounding)."""
         k = np.searchsorted(self.offsets, self.plan, side="right") - 1
         return {n: float((k == i).mean()) for i, n in enumerate(self.names)}
-
-
-class GPTData(L.LightningDataModule):
-    def __init__(self, cfg: Config, seen: np.ndarray | None = None):
-        super().__init__()
-        self.cfg = cfg
-        self.seen = seen  # windows (positions in the mix plan) an earlier run consumed (a resumed run skips them)
-        self.weights = cfg.mix_weights
-        self.roots = {s: corpus_root(cfg, s) for s in self.weights}
-        self.val_roots = {s: corpus_root(cfg, s) for s in cfg.val_names}
-
-    def prepare_data(self) -> None:
-        for root in self.roots.values():
-            load_meta(root, "train")  # fails with the commands to run if a source is not encoded
-        for root in self.val_roots.values():
-            load_meta(root, "validation")
-
-    def setup(self, stage: str | None = None) -> None:
-        bs = self.cfg.block_size
-        self.train_ds = MixWindows(self.roots, self.weights, bs, self.cfg.seed)
-        vals = [Windows(root / "validation", bs) for root in self.val_roots.values()]
-        self.val_ds = [Subset(v, val_window_ids(len(v), bs, self.cfg.val_tokens)) for v in vals]
-
-    def train_dataloader(self) -> DataLoader:
-        n = self.cfg.num_workers
-        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
-
-    def val_dataloader(self) -> list[DataLoader]:
-        n = min(2, self.cfg.num_workers)
-        return [DataLoader(ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=True) for ds in self.val_ds]

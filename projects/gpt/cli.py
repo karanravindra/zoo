@@ -26,14 +26,10 @@ import numpy as np
 import torch
 import tyro
 from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, PrepareEvalsConfig, SampleConfig, SynthConfig, TokenizerConfig
-from data import GPTData, consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
+from data import consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
-from prepare import download_source, encode_source, train_tokenizers
-from pretrain import LitGPT, ValSchedule
-from torchinfo import summary
 
 from zoo.data.text import Shards
-from zoo.training import load_module, make_trainer
 from zoo.utils.device import get_device, seed_everything
 
 PROJECT = "gpt"
@@ -77,6 +73,12 @@ def resume_state(cfg: Config, n_windows: int) -> tuple[dict, list[dict]]:
 
 
 def pretrain(cfg: Config) -> None:
+    from datamodule import GPTData
+    from pretrain import LitGPT, ValSchedule
+    from torchinfo import summary
+
+    from zoo.training import make_trainer
+
     seed_everything(cfg.seed, deterministic=cfg.deterministic)
     weights = cfg.mix_weights
     train_meta = {name: load_meta(corpus_root(cfg, name), "train") for name in weights}
@@ -132,6 +134,10 @@ def pretrain(cfg: Config) -> None:
 
 
 def sample(cfg: SampleConfig) -> None:
+    from pretrain import LitGPT
+
+    from zoo.training import load_module
+
     seed_everything(cfg.seed)
     device = get_device()
     module = load_module(LitGPT, cfg.ckpt, map_location=device).to(device)
@@ -170,6 +176,8 @@ def synth(cfg: SynthConfig) -> None:
 
 
 def describe(cfg: DescribeConfig) -> None:
+    from torchinfo import summary
+
     """The torch environment, the model of the flags (the same network as `pretrain`), its torchinfo summary and one forward pass on CPU."""
     print("== torch")
     print(f"  version {torch.__version__}, cuda build {torch.version.cuda}, cuda available {torch.cuda.is_available()}, mps available {torch.backends.mps.is_available()}")
@@ -200,12 +208,18 @@ Command = (
 def main(cmd: Command) -> None:
     match cmd:
         case DownloadConfig():
+            from prepare import download_source
+
             download_source(cmd)
             sys.stdout.flush()
             os._exit(0)  # the stream is abandoned half read, and pyarrow's prefetch threads crash the interpreter's normal shutdown (exit code 134) after the files are written
         case TokenizerConfig():
+            from prepare import train_tokenizers
+
             train_tokenizers(cmd)
         case EncodeConfig():
+            from prepare import encode_source
+
             encode_source(cmd)
         case DescribeConfig():  # before Config: a subclass
             describe(cmd)

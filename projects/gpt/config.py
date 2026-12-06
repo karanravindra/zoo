@@ -12,7 +12,7 @@ from zoo.training import RunConfig
 
 Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada", "copa", "winogrande", "story_cloze", "cbt_cn", "cbt_ne", "lama", "synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
-QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "blimp", "hellaswag", "piqa", "sciq")  # what `eval --quick` scores: the tasks that move for a 100M model
+QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "pg19", "blimp", "hellaswag", "piqa", "sciq", "lambada")  # what `eval --quick` scores: the tasks that move for a 100M model
 LR_REF_DIM = 256  # the width that `lr` is the peak for when `lr_width_exp` is set
 VAL_ALIGN = 64  # the validation set is a multiple of this many windows, so every micro-batch size up to it divides it
 
@@ -307,8 +307,11 @@ class EvalConfig:
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
     synth: Path | None = None  # the directory of the synthetic sets for the synth_* tasks (`cli.py synth` writes them; default <data>/gpt/tokens/<tokenizer>-<V>/<source>/synthetic)
     wandb: bool = True  # also write the numbers to the run's W&B summary, as eval/<task>/<metric>, for a full evaluation only (WANDB_MODE=offline when unreachable)
+    exact: bool = False  # score with the classifier in float32, as before (4x slower on a large vocabulary). Off, the hidden states and the classifier are rounded to bf16 as training's autocast does, one fused pass takes the loss and top-1, and the norms, the rotary embedding and each SwiGLU's gate and up projections run as one kernel each: the mean losses agree to about 1e-5 (a token's loss moves by ~0.003), but near-tie items of an accuracy flip, a few of 500; saved under its own key
+    bf16_residual: bool = False  # keep the residual stream in bf16 instead of float32 while scoring (about 3% faster on a large model, the scores shift slightly: saved under its own key; no effect with --exact)
+    skip_saved: bool = False  # tasks already saved for this checkpoint and these settings are loaded instead of scored again (a change to the scoring code is not noticed: leave it off to re-score)
     compile: bool = False  # compile the network for the scoring (kernel fusion, and the fused FlexAttention instead of its unfused eager version); passes are padded to a few widths so that it compiles a handful of times. Results agree with the eager ones to float rounding. Not for --hf
-    quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, blimp, hellaswag, piqa, sciq (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
+    quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, pg19, blimp, hellaswag, piqa, sciq, lambada (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
 
     def __post_init__(self) -> None:
         if self.quick:

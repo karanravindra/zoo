@@ -53,10 +53,13 @@ Files:
 - `config.py`: `Config` (the model, optimization and evaluation fields on top of `zoo.training.RunConfig`), and one config per other command (`DownloadConfig`, `TokenizerConfig`, `EncodeConfig`, `DescribeConfig`, `SampleConfig`, `PrepareEvalsConfig`, `EvalConfig`, `SynthConfig`, `BaselineConfig`).
 - `model.py`: the network and its KV-cache `generate`, shared by every stage.
 - `pretrain.py`: `LitGPT`, the pretraining `LightningModule`.
-- `data.py`: the data locations, special tokens, `MixWindows` / `mix_plan` (a mix of sources as one dataset) and `GPTData` (shuffled windows, one validation loader per source).
+- `data.py`: the data locations, special tokens, and `MixWindows` / `mix_plan` (a mix of sources as one dataset).
+- `datamodule.py`: `GPTData`, the `LightningDataModule` (shuffled windows, one validation loader per source). Apart from `data.py` so that commands that do not train never import Lightning.
 - `prepare.py`: `SOURCES` (a new source is one more entry) and the three stages: `download_source`, `train_tokenizers` (with `truncate_bpe`) and `encode_source`.
 - `sweeps/vocab.sh`: the vocabulary sweep (5 sizes x 3 model sizes at equal FLOPs, run one after another; `DRY=1` prints the commands).
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
+- `loading.py`: `load_scoring_model`, a checkpoint (its EMA weights) as a bare network on the GPU, without Lightning: the file is memory-mapped and the weights are copied straight into a network built on the device. Importing `cli`, `evals`, `loading` or `nll` loads none of Lightning, torchvision or `torch._dynamo` (a test checks it): a cold `eval` of one model starts in about a second and a half.
+- `nll.py`: the fused scoring kernels: `nll_hits` (one kernel multiplies tiles of the bf16 classifier by the hidden states and folds each tile of logits into a running softmax, so the logits are never written; `nll_hits_unfused` is the plain matmul plus a pass over its logits), `fuse_norms` (each RMSNorm as one Triton pass, the residual adds folded into the norms after them, and each dense SwiGLU's gate and up projections as one dual-GEMM kernel with `silu * up` as its epilogue, so the two intermediates are never written) and `fused_rope` (the rotary embedding, scoring only).
 
 Notes:
 - **Shards.** Text goes to temporary shards of `--shard-mb` MB and tokens to `--shard-tokens` tokens per `.npy`
@@ -106,15 +109,21 @@ Notes:
 validation documents' URL and edu score to `raw/fineweb-edu/validation/docs.json`. For cache-only scoring, set
 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Use `--no-wandb` to skip publishing results.
 
-- `--quick` is a fast check: 500 items per task, 2M tokens of each loss set, and val, wikitext, blimp, hellaswag, piqa and sciq (each only where the flag is not given). It is saved apart from a full
+- `--quick` is a fast check: 500 items per task, 2M tokens of each loss set, and val, wikitext, pg19, blimp, hellaswag, piqa, sciq and lambada (each only where the flag is not given). It is saved apart from a full
+- The task data load once per process and are shared by every checkpoint of a call: the multiple-choice, BLiMP and LAMBADA sets are read straight from the Arrow files of the `datasets` cache (`hf_dataset`: about 1 ms a set instead of 0.4-0.9 s through `load_dataset`, and `datasets` is never imported; a set with no single cached copy, or a `+` split, falls back to `load_dataset`), the window plans are cached per tokenizer, the next checkpoint's hash is computed while the current one is scored, and a background thread builds the encodings and window plans of the later tasks (`prepare_task`, into the same cache, which builds each key once) while the GPU scores the first.
+- `--skip-saved` loads the tasks already saved for this checkpoint and these settings instead of scoring them again (a vocabulary sweep's second pass, or a crash half way through the suite, costs a few seconds); it cannot notice a change to the scoring code, so leave it off after one.
+- `--bf16-residual` keeps the residual stream in bf16 while scoring, as the sublayers and norms already work in it: about 3% faster on a large model (855k to 881k tok/s at 8 layers x 512) for a shift of about 1e-4 relative in the losses and a near-tie item or two in the accuracies (val 3.7532 to 3.7533, pg19 5.0683 to 5.0686, blimp 0.7542 to 0.7546 on the 42M vocabulary-sweep model). Training keeps the stream in float32, so the default scores the same numerics; the flag is saved under its own key and has no effect with `--exact`.
   evaluation and never logged to W&B; its error bars are about twice as wide.
+- `--exact` scores with the classifier in float32, as evaluations did before the fused kernel (about 4x slower on a 32k vocabulary). Off by default: the hidden states and the classifier are rounded to bf16, as
+  training's autocast does, and `nll.py` takes the cross-entropy and the top-1 from the classifier's tiles without writing the logits, and runs each RMSNorm as one kernel instead of eight (with the residual add before it), the rotary embedding as one and each SwiGLU's gate and up projections with their product as one. Together they make scoring about twice as fast as the eager network; the norm and the classifier change the losses by 3e-6 relative at most, the rotary kernel is bit-identical to eager and the SwiGLU kernel gives the same values wherever the hidden size is a multiple of 32 and dim >= 64, and Triton compiles the kernels on the first run on a machine (a few seconds, then cached). The mean losses agree with the float32 ones to about 1e-5 relative (a single token's loss moves by about 0.003, with no bias).
+  An accuracy moves only through near-tie items, a few of 500 (at most 3% relative, a typical task well under 1%). Compare runs scored the same way. The setting is part of the results key, so the two never mix.
 - `--compile` compiles the network for the scoring and pads every pass to one of a few widths (128, 256, 512, 1024, `block_size`) so that it compiles a handful of times; results match the eager ones to float rounding
   (a test checks the padding). Eager attention runs FlexAttention unfused, so this is meant to be faster; it has not been timed yet, so it is off by default.
 - `--hf <model id>...` scores Hugging Face causal LMs (e.g. `HuggingFaceTB/SmolLM2-135M openai-community/gpt2`) on the same texts. The token-id sets (`synth_copy`, `synth_loop`) are left out by default and refused by name; the synthetic sets are scored when built. The loss sets are in bits per byte, which does not depend on the tokenizer, and our
   validation shards are decoded back to text (lossless: the bytes match the corpus metadata) and re-tokenized. Results go to `<runs>/gpt/hf/<model>/eval/` and, as a full evaluation, to W&B as one run per model in the
   group `hf-reference` (eval values only).
 
-Each completed task is saved to `<run dir>/eval/<key>.json`, keyed by the checkpoint SHA-256 and evaluation settings.
+Each completed task is saved to `<run dir>/eval/<key>.json`, keyed by the checkpoint SHA-256 and evaluation settings (the classifier precision among them: `--exact` keeps the keys of the evaluations from before the fused kernel).
 Calls with matching keys can fill in tasks over time. Full evaluations also update `<run dir>/eval.json` with the latest
 full report. Quick checks using `--limit` or `--limit-tokens` have their own reports. W&B metrics use
 `eval/<task>/<metric>`, one history row at the run's last step so charts have a point (a full evaluation only: a `--limit` check does not overwrite it) and the run ID from the run's W&B directory when available. By default `eval` runs every task.
