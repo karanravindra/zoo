@@ -866,13 +866,14 @@ def lambada_encoded(sc: Scorer, texts: list[str]) -> tuple[list, list]:
 
 
 def lambada_data(sc: Scorer, cfg: EvalConfig):
-    texts = cached(("lambada", cfg.limit), lambda: (lambda t: t[: cfg.limit] if cfg.limit else t)(hf_dataset("lambada")["text"]))
-    return (texts, *cached(("lambada_encoded", sc.ident, cfg.limit), lambda: lambada_encoded(sc, texts)))
+    """All 5,153 passages whatever `cfg.limit`: LAMBADA is the signal runs are compared by, so a quick check scores it in full too (it costs about a second)."""
+    texts = cached(("lambada",), lambda: hf_dataset("lambada")["text"])
+    return (texts, *cached(("lambada_encoded", sc.ident), lambda: lambada_encoded(sc, texts)))
 
 
 def task_lambada(sc: Scorer, cfg: EvalConfig) -> dict:
     texts, ctxs, conts = lambada_data(sc, cfg)
-    lp, ok = sc.score(ctxs, conts, "lambada", ("lambada_encoded", sc.ident, cfg.limit))
+    lp, ok = sc.score(ctxs, conts, "lambada", ("lambada_encoded", sc.ident))
     acc = float(ok.mean())
     return {"n": len(texts), "acc": acc, "acc_se": se(acc, len(texts)), "ppl": float(np.exp(-lp.mean())), "loss": float(-lp.mean())}
 
@@ -1019,7 +1020,7 @@ def prepare_task(sc: Scorer, task: str, cfg: EvalConfig) -> None:
                 sc.shared_plan([[sc.eot]] * len(conts), conts, ("blimp_encoded", sc.ident, cfg.limit))
             case "lambada":
                 _, ctxs, conts = lambada_data(sc, cfg)
-                sc.shared_plan(ctxs, conts, ("lambada_encoded", sc.ident, cfg.limit))
+                sc.shared_plan(ctxs, conts, ("lambada_encoded", sc.ident))
             case "arc_easy" | "arc_challenge" | "mmlu" | "lama" | "story_cloze" | "hellaswag" | "piqa" | "sciq" | "copa" | "winogrande" | "cbt_cn" | "cbt_ne":
                 ctxs, conts, *_ = cached(("mc_encoded", task, sc.ident, cfg.limit), lambda: mc_encoded(sc, task, cfg.limit))
                 sc.shared_plan(ctxs, conts, ("mc_encoded", task, sc.ident, cfg.limit))

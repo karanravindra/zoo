@@ -83,8 +83,18 @@ def official_version() -> str:
 
 
 def run_official(sc: Scorer, tasks: list[str], limit: int, add_bos: bool = False) -> dict[str, dict]:
-    """The `OFFICIAL` tasks among `tasks` scored by lm-evaluation-harness on `sc`, as result dicts shaped like ours (n, acc, acc_se, acc_norm, ..., blimp paradigms). One `evaluate` call: the
-    harness hands all their requests to the model together. `limit` (0: all) is per task, per paradigm for blimp, as ours. Only the folders of the tasks asked for are indexed (all 228 take 6 s)."""
+    """The `OFFICIAL` tasks among `tasks` scored by lm-evaluation-harness on `sc`, as result dicts shaped like ours (n, acc, acc_se, acc_norm, ..., blimp paradigms). `limit` (0: all) is per task,
+    per paradigm for blimp, as ours, except for LAMBADA, which is always scored in full, as ours: the harness takes one limit per `evaluate` call, so with a limit LAMBADA gets a call of its own."""
+    lm = ScorerLM(sc, add_bos=add_bos)
+    rest = [t for t in tasks if t != "lambada"] if limit else tasks
+    results = evaluate_official(lm, rest, limit) if rest else {}
+    if rest != tasks:
+        results |= evaluate_official(lm, ["lambada"], 0)
+    return results
+
+
+def evaluate_official(lm: ScorerLM, tasks: list[str], limit: int) -> dict[str, dict]:
+    """One `evaluate` call: the harness hands all the tasks' requests to the model together. Only the folders of the tasks asked for are indexed (all 228 take 6 s)."""
     import lm_eval
     from lm_eval.tasks import TaskManager, get_task_dict
 
@@ -95,7 +105,7 @@ def run_official(sc: Scorer, tasks: list[str], limit: int, add_bos: bool = False
         manager = TaskManager(include_path=[root / folder for folder in dict.fromkeys(OFFICIAL[t][1] for t in tasks)], include_defaults=False)
         return get_task_dict(names, manager)
 
-    out = lm_eval.evaluate(ScorerLM(sc, add_bos=add_bos), cached(("lm_eval_tasks", tuple(names)), build), limit=limit or None, cache_requests=True, bootstrap_iters=0, log_samples=False)
+    out = lm_eval.evaluate(lm, cached(("lm_eval_tasks", tuple(names)), build), limit=limit or None, cache_requests=True, bootstrap_iters=0, log_samples=False)
     label = official_version()
     results = {}
     for task, name in zip(tasks, names):

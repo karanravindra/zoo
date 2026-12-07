@@ -305,6 +305,23 @@ class GPTTests(unittest.TestCase):
         self.assertEqual((c2, k2, k3), ([0], sc.encode("ef"), sc.encode("gh")))  # no leading space on a sentence that starts a document
         self.assertEqual((result["n"], result["acc"]), (2, 0.5))  # item 0: -1 beats -3; item 1: gold is the second, -2.5 < -2
 
+    def test_lambada_scores_every_passage_whatever_the_limit(self):
+        class Fake:
+            eot, bs = 0, 64
+            ident = ("fake",)
+
+            def encode(self, text):
+                return [ord(c) % 50 + 1 for c in text]
+
+            def score(self, ctxs, conts, label, plan_key=None):
+                return np.full(len(ctxs), -1.0), np.ones(len(ctxs), dtype=bool)
+
+        texts = [f"a b c{i} d" for i in range(7)]
+        for limit in (0, 3):  # --quick sets 500
+            with patch("evals.hf_dataset", return_value={"text": texts}), patch.dict(evals._CACHE, clear=True):
+                result = evals.task_lambada(Fake(), EvalConfig(ckpts=(), limit=limit))
+            self.assertEqual((result["n"], result["acc"]), (7, 1.0), limit)
+
     def test_cache_and_full_forward_agree_across_document_boundaries(self):
         torch.manual_seed(17)
         idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5], [2, 0, 3, 4, 0, 5, 6]])
@@ -721,6 +738,24 @@ class OfficialHarnessTests(unittest.TestCase):
         self.assertEqual(out, [(0.0, True), (1.0, False)])
         ScorerLM(sc, add_bos=False).loglikelihood(self.requests(("ab", " cd")), disable_tqdm=True)
         self.assertEqual(seen["ctxs"], [[ord("a"), ord("b")]])  # the harness's own default: no token before the context
+
+    def test_lambada_is_scored_in_full_in_a_call_of_its_own_when_there_is_a_limit(self):
+        import harness
+
+        calls = []
+
+        def evaluate(lm, tasks, limit):
+            calls.append((list(tasks), limit))
+            return {t: {"n": 1} for t in tasks}
+
+        sc = SimpleNamespace(eot=0)
+        with patch("harness.evaluate_official", evaluate):
+            both = harness.run_official(sc, ["sciq", "lambada", "piqa"], 500)
+            full = harness.run_official(sc, ["sciq", "lambada"], 0)
+            no_lambada = harness.run_official(sc, ["sciq"], 500)
+            only_lambada = harness.run_official(sc, ["lambada"], 500)
+        self.assertEqual(calls, [(["sciq", "piqa"], 500), (["lambada"], 0), (["sciq", "lambada"], 0), (["sciq"], 500), (["lambada"], 0)])
+        self.assertEqual((set(both), set(full), set(no_lambada), set(only_lambada)), ({"sciq", "lambada", "piqa"}, {"sciq", "lambada"}, {"sciq"}, {"lambada"}))
 
     def test_an_official_run_has_its_own_key_and_file_and_marks_the_tasks_it_ran_itself(self):
         results = {"sciq": {"n": 500, "acc": 0.6, "acc_se": 0.02, "acc_norm": 0.5, "acc_norm_se": 0.02, "harness": "lm-eval 9.9"}}

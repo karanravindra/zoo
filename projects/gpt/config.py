@@ -301,7 +301,7 @@ class EvalConfig:
     hf_source: str = "fineweb-edu"  # ... of this source
     hf_block: int = 2048  # context window the --hf models are scored with (capped at the model's own)
     tasks: tuple[Task, ...] = ()  # () = every task, or val and blimp for a TinyStories model; val = the corpus's own validation split, sliced
-    limit: int = 0  # > 0: only this many items per task (per paradigm for blimp), for a quick check
+    limit: int = 0  # > 0: only this many items per task (per paradigm for blimp), for a quick check; lambada always scores all of its passages
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
     batch_tokens: int = 32_768  # tokens per forward pass (lower it if the GPU runs out of memory)
@@ -313,7 +313,7 @@ class EvalConfig:
     official_bos: bool = False  # --harness official: put the end-of-text token before every context (HFLM's add_bos_token), as each document starts in our corpora. Off is the harness's own default, the numbers other models are published with
     skip_saved: bool = False  # tasks already saved for this checkpoint and these settings are loaded instead of scored again (a change to the scoring code is not noticed: leave it off to re-score)
     compile: bool = False  # compile the network for the scoring (kernel fusion, and the fused FlexAttention instead of its unfused eager version); passes are padded to a few widths so that it compiles a handful of times. Results agree with the eager ones to float rounding. Not for --hf
-    quick: bool = False  # a fast check: 500 items per task (--limit), 2M tokens of each loss set (--limit-tokens), and val, wikitext, pg19, blimp, hellaswag, piqa, sciq, lambada (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
+    quick: bool = False  # a fast check: 500 items per task (--limit; lambada in full), 2M tokens of each loss set (--limit-tokens), and val, wikitext, pg19, blimp, hellaswag, piqa, sciq, lambada (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
 
     def __post_init__(self) -> None:
         if self.quick:
