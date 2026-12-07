@@ -183,6 +183,7 @@ tokens/<name>-<V>/<source>/{tokenizer.json,train,validation}    encode     (per 
 | Source | Hub dataset | Notes |
 | --- | --- | --- |
 | `fineweb-edu` | `HuggingFaceFW/fineweb-edu` sample-10BT | 5,000 validation documents |
+| `fineweb-edu-5b` | the same stream | stored apart, for a long download: the same 5,000 validation documents and the same first training documents as `fineweb-edu`, so `val/fineweb-edu` scores it too. `download --source fineweb-edu-5b --tokens 5750000000` reads about 21 GB of text, 5.1B tokens at vocabulary 16,384 (the stream gives 0.89 tokens at 16,384 for each at 4,096), and `encode --sources fineweb-edu-5b --vocab 16384` writes them (10 GB) |
 | `wiki` | `wikimedia/wikipedia` 20231101.en | seeded shuffle, articles under 1,000 characters skipped, WikiText-103's validation and test articles left out (title and 13-gram overlap) |
 | `code` | `codeparrot/codeparrot-clean` | Python files from GitHub |
 | `math` | `HuggingFaceTB/finemath` finemath-4plus | |

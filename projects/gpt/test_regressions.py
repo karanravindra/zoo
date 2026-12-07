@@ -322,6 +322,9 @@ class GPTTests(unittest.TestCase):
                 result = evals.task_lambada(Fake(), EvalConfig(ckpts=(), limit=limit))
             self.assertEqual((result["n"], result["acc"]), (7, 1.0), limit)
 
+    def test_the_long_fineweb_source_is_the_same_stream_as_fineweb_edu(self):
+        self.assertIs(prepare.SOURCES["fineweb-edu-5b"], prepare.SOURCES["fineweb-edu"])  # same documents and validation set, stored apart
+
     def test_cache_and_full_forward_agree_across_document_boundaries(self):
         torch.manual_seed(17)
         idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5], [2, 0, 3, 4, 0, 5, 6]])

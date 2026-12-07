@@ -64,8 +64,10 @@ class Source:
     decontaminate: bool = False  # drop documents that are, or copy, WikiText-103's validation or test articles
 
 
+FINEWEB_EDU = Source("HuggingFaceFW/fineweb-edu", name="sample-10BT", val_docs=5000)
 SOURCES: dict[str, Source] = {
-    "fineweb-edu": Source("HuggingFaceFW/fineweb-edu", name="sample-10BT", val_docs=5000),
+    "fineweb-edu": FINEWEB_EDU,
+    "fineweb-edu-5b": FINEWEB_EDU,  # the same stream, so the same validation documents and the same first training documents, kept apart so that a longer download (`--tokens`) leaves `fineweb-edu` and the sizes encoded from it alone
     "wiki": Source("wikimedia/wikipedia", name="20231101.en", shuffle=True, min_chars=1000, render=lambda r: f"{r['title']}\n\n{r['text']}", decontaminate=True),
     "code": Source("codeparrot/codeparrot-clean", text="content", min_chars=200),  # Python files from GitHub
     "math": Source("HuggingFaceTB/finemath", name="finemath-4plus"),
