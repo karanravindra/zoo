@@ -56,7 +56,7 @@ Files:
 - `data.py`: the data locations, special tokens, and `MixWindows` / `mix_plan` (a mix of sources as one dataset).
 - `datamodule.py`: `GPTData`, the `LightningDataModule` (shuffled windows, one validation loader per source). Apart from `data.py` so that commands that do not train never import Lightning.
 - `prepare.py`: `SOURCES` (a new source is one more entry) and the three stages: `download_source`, `train_tokenizers` (with `truncate_bpe`) and `encode_source`.
-- `sweeps/shapes.sh`: pretrains a grid of widths and depths.
+- `sweeps/shapes.sh`: pretrains a ladder of sizes at a fixed aspect (`--aspect 64`, width = 64 x layers; 1 to 12 layers, 1.1M to 126M parameters) on `fineweb-edu-5b` at vocabulary 16,384, each for 20 tokens per parameter, named `shapes-a64-l<layers>-t20`, with the peak LR `2e-3 x (256 / width)` (`--lr 2e-3 --lr-width-exp 1.0`). At 20 tokens per parameter, 14 layers is the last size that fits in one pass over the 5.1B tokens (16 would be capped).
 - `gmm.py`: the Triton kernels behind `--moe-impl triton` (`auto` on CUDA with bf16): a grouped GEMM and the fused routed MLP of a layer (gather, SwiGLU experts, weighted combine) with their backward passes, as custom ops. Imported only by a model with experts.
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
 - `loading.py`: `load_scoring_model`, a checkpoint (its EMA weights) as a bare network on the GPU, without Lightning: the file is memory-mapped and the weights are copied straight into a network built on the device. Importing `cli`, `evals`, `loading` or `nll` loads none of Lightning, torchvision or `torch._dynamo` (a test checks it): a cold `eval` of one model starts in about a second and a half.
