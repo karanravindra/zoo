@@ -542,6 +542,19 @@ class GPTTests(unittest.TestCase):
         self.assertEqual(graphs("grouped", True, 3), 1)  # no host sync, no data-dependent shape: it traces without a graph break
         self.assertEqual(graphs("loop", False, 1), graphs("loop", False, 4))  # its split sizes vary with the batch, so it stays out of the compiled graph
 
+    def test_a_moe_model_uses_cuda_graphs_only_when_its_experts_do_not_sync_with_the_host(self):
+        def cudagraphs(**kw) -> bool:
+            lit = pretrain.LitGPT(moe_cfg(compile=True, **({"global_batch": 16, "batch_size": 1} | kw)).__dict__ | {})  # 16 tokens a step and a micro-batch: no accumulation
+            with patch.object(pretrain, "compile_") as compile_:
+                lit.setup("fit")
+            return compile_.call_args.kwargs["cudagraphs"]
+
+        self.assertTrue(cudagraphs(moe_experts=0))  # dense: graphs
+        self.assertFalse(cudagraphs(moe_impl="grouped"))  # grouped_mm syncs with the host on some GPUs, which a CUDA graph cannot capture
+        self.assertFalse(cudagraphs(moe_impl="loop"))  # it reads the counts on the host
+        self.assertTrue(cudagraphs(moe_impl="triton"))  # the Triton GEMM keeps the offsets on the device
+        self.assertFalse(cudagraphs(moe_experts=0, global_batch=32))  # gradient accumulation, as before
+
     def test_moe_cache_and_full_forward_agree(self):
         torch.manual_seed(17)
         idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5], [2, 0, 3, 4, 0, 5, 6]])

@@ -56,7 +56,9 @@ class LitGPT(L.LightningModule):
         on_cuda_bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
         self.loss_impl = ("cce" if on_cuda_bf16 else "torch_compile") if self.cfg.loss == "auto" else self.cfg.loss
         if self.cfg.compile and stage == "fit":
-            compile_(self.net, cudagraphs=self.cfg.grad_accum == 1)  # CUDA graphs cannot accumulate gradients over micro-batches
+            # CUDA graphs cannot accumulate gradients over micro-batches, nor capture experts that sync with the host: torch's grouped_mm copies its group offsets to the host on some GPUs (an RTX 5070 Ti, sm_120), the loop reads its counts
+            sync_free = not self.cfg.moe_experts or self.cfg.moe_impl == "triton" or (self.cfg.moe_impl == "auto" and on_cuda_bf16)  # a dense model, or experts on the Triton GEMM
+            compile_(self.net, cudagraphs=self.cfg.grad_accum == 1 and sync_free)
 
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         return self.net.logits(self.net(idx))
