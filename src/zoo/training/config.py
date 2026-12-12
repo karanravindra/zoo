@@ -16,7 +16,9 @@ class RunConfig:
     max_steps: int = -1  # stop after this many optimizer steps (-1 = use epochs)
     seed: int = 0  # Python, NumPy and torch RNGs
     deterministic: bool = False  # deterministic kernels (slower)
+    benchmark: bool = False  # cuDNN autotuner: faster convolutions when the input shapes are fixed; off whenever --deterministic is on
     precision: str = "bf16-mixed"  # Lightning precision: "bf16-mixed", "32-true", "16-mixed", ...
+    matmul_precision: Literal["highest", "high", "medium"] = "high"  # float32 matmuls: "high" runs them on TF32 tensor cores (NVIDIA), "highest" is exact fp32; bf16 matmuls and MPS are unaffected
     grad_clip: float = 0.0  # max gradient norm (0 = off)
     lr_schedule: Literal["constant", "cosine", "linear", "onecycle"] = "cosine"  # "constant" = no decay; see zoo.training.make_scheduler
     warmup: int = 0  # linear warmup steps (constant, cosine, linear)
