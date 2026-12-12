@@ -147,8 +147,8 @@ class GPTData(L.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader:
         n = self.cfg.num_workers
-        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
+        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=torch.cuda.is_available())
 
     def val_dataloader(self) -> DataLoader:
         n = min(2, self.cfg.num_workers)
-        return DataLoader(self.val_ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=True)
+        return DataLoader(self.val_ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=torch.cuda.is_available())
