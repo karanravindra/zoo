@@ -687,6 +687,136 @@ class ScoringKernelTests(unittest.TestCase):
         self.assertLess((out - ref).abs().mean().item(), 0.01 * ref.abs().mean().item())
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "the grouped GEMM is Triton")
+class TritonExpertsTests(unittest.TestCase):
+    def test_grouped_gemm_matches_a_per_expert_reference_in_values_and_gradients(self):
+        from gmm import grouped_gemm
+
+        cases = [  # (experts, n, k, rows of each expert): ragged groups, empty experts, one expert with everything, sizes that are not a tile, a token or two (decoding)
+            (8, 256, 384, [5, 130, 0, 257, 33, 1, 700, 64]),
+            (8, 256, 384, [0, 0, 0, 1000, 0, 0, 0, 0]),
+            (8, 24, 16, [3, 0, 9, 17, 5, 0, 1, 11]),
+            (6, 40, 72, [20, 0, 41, 7, 100, 3]),
+            (32, 256, 384, [1, 0, 0, 1] + [0] * 27 + [1]),
+            (4, 384, 256, [3072, 3071, 3073, 3072]),
+        ]
+        for dtype in (torch.bfloat16, torch.float16):
+            for e, n, k, counts in cases:
+                with self.subTest(dtype=dtype, experts=e, n=n, k=k, counts=counts[:4]):
+                    g = torch.Generator(device="cuda").manual_seed(0)
+                    c = torch.tensor(counts, device="cuda")
+                    m = int(c.sum())
+                    x = torch.randn(m, k, device="cuda", generator=g).to(dtype).requires_grad_()
+                    w = (torch.randn(e, n, k, device="cuda", generator=g) * 0.1).to(dtype).requires_grad_()
+                    dy = torch.randn(m, n, device="cuda", generator=g).to(dtype)
+                    y = grouped_gemm(x, w, c.cumsum(0).to(torch.int32))
+                    y.backward(dy)
+                    xr, wr = x.detach().float().requires_grad_(), w.detach().float().requires_grad_()
+                    ends = c.cumsum(0).tolist()
+                    yr = torch.cat([xr[a:b] @ wr[i].T for i, (a, b) in enumerate(zip([0] + ends[:-1], ends))])
+                    yr.backward(dy.float())
+                    for got, want in ((y, yr), (x.grad, xr.grad), (w.grad, wr.grad)):
+                        self.assertLess(float((got.float() - want).abs().max() / want.abs().max()), 1e-2)
+
+    def test_routed_mlp_matches_a_reference_in_values_and_every_gradient(self):
+        self.check_routed_mlp(lambda dtype: torch.float32)
+
+    def test_routed_mlp_in_the_compute_dtype_matches_the_reference_too(self):  # what the model asks for: the backward then gathers half-size gradients
+        self.check_routed_mlp(lambda dtype: dtype)
+
+    def check_routed_mlp(self, out_dtype_of):
+        from gmm import routed_mlp
+
+        def routing(t, e, k, bias, generator):
+            scores = (torch.randn(t, e, device="cuda", generator=generator) + bias).softmax(-1)
+            weight, picked = scores.topk(k, dim=-1)
+            flat = picked.reshape(-1)
+            order = flat.argsort(stable=True)
+            back = torch.empty_like(order).scatter_(0, order, torch.arange(len(order), device="cuda"))
+            return weight.reshape(-1).contiguous(), order, back, torch.bincount(flat, minlength=e)
+
+        def reference(x, weight, order, back, counts, w1, w3, w2, k):  # the experts one at a time on the gathered rows, then the weighted sum of each token's rows
+            xs, outs, start = x[order // k], [], 0
+            for i, c in enumerate(counts.tolist()):
+                xe = xs[start : start + c]
+                outs.append((F.silu(xe @ w1[i].T) * (xe @ w3[i].T)) @ w2[i].T)
+                start += c
+            return (torch.cat(outs)[back].view(-1, k, x.shape[1]) * weight.view(-1, k, 1)).sum(1)
+
+        e_bias = lambda e, kill=(): torch.tensor([-1e9 if i in kill else 0.0 for i in range(e)], device="cuda")  # noqa: E731
+        cases = [  # (tokens, experts, top_k, dim, hidden, experts that get nothing)
+            (2048, 32, 3, 384, 256, ()),  # the L6 shape
+            (1000, 16, 2, 384, 256, (0, 5, 6, 15)),
+            (333, 8, 2, 24, 40, ()),  # sizes that are not a tile
+            (257, 6, 3, 72, 48, ()),
+            (700, 8, 1, 64, 64, ()),  # top 1
+            (100, 4, 4, 32, 32, ()),  # every token uses every expert
+            (1, 32, 3, 384, 256, ()),  # decoding: fewer rows than experts
+            (2, 32, 3, 384, 256, ()),
+        ]
+        for dtype in (torch.bfloat16, torch.float16):
+            for t, e, k, d, h, kill in cases:
+                with self.subTest(dtype=dtype, tokens=t, experts=e, top_k=k, dim=d, hidden=h, empty=kill):
+                    g = torch.Generator(device="cuda").manual_seed(0)
+                    weight, order, back, counts = routing(t, e, k, e_bias(e, kill), g)
+                    x = torch.randn(t, d, device="cuda", generator=g).to(dtype).requires_grad_()
+                    w1, w3 = ((torch.randn(e, h, d, device="cuda", generator=g) * 0.1).to(dtype).requires_grad_() for _ in range(2))
+                    w2 = (torch.randn(e, d, h, device="cuda", generator=g) * 0.1).to(dtype).requires_grad_()
+                    weight.requires_grad_()
+                    y = routed_mlp(x, order, back, weight, counts.cumsum(0).to(torch.int32), w1, w3, w2, k, out_dtype_of(dtype))
+                    self.assertEqual(y.dtype, out_dtype_of(dtype))
+                    dy = torch.randn(y.shape, device="cuda", generator=g)
+                    y.backward(dy.to(y.dtype))
+                    ref = [p.detach().float().requires_grad_() for p in (x, weight, w1, w3, w2)]
+                    want_y = reference(ref[0], ref[1], order, back, counts, ref[2], ref[3], ref[4], k)
+                    want_y.backward(dy.to(y.dtype).float())
+                    for name, got, want in (("y", y, want_y), ("dx", x.grad, ref[0].grad), ("dweight", weight.grad, ref[1].grad), ("dw1", w1.grad, ref[2].grad), ("dw3", w3.grad, ref[3].grad), ("dw2", w2.grad, ref[4].grad)):
+                        self.assertLess(float((got.float() - want).abs().max() / (want.abs().max() + 1e-8)), 2e-2, name)
+
+    def test_a_model_with_triton_experts_matches_the_loop_in_loss_and_gradients(self):
+        def run(impl: str):
+            torch.manual_seed(0)
+            net = Llama(moe_cfg(moe_impl=impl, block_size=32)).cuda()
+            idx = torch.randint(2, 32, (6, 32), device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                h, balance, imbalance = net(idx, moe_stats=True)
+            (h.float().pow(2).mean() + 0.001 * balance).backward()
+            return h.float(), balance, {n: p.grad for n, p in net.named_parameters()}
+
+        h_ref, balance_ref, grads_ref = run("loop")
+        h, balance, grads = run("triton")
+        torch.testing.assert_close(h, h_ref, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(balance, balance_ref, atol=1e-3, rtol=1e-3)
+        for name, want in grads_ref.items():
+            self.assertLess(float((grads[name].float() - want.float()).abs().max() / (want.float().abs().max() + 1e-8)), 3e-2, name)
+
+    def test_triton_experts_run_inside_a_cuda_graph_and_replay_the_same_numbers(self):
+        torch.manual_seed(0)
+        net = Llama(moe_cfg(moe_impl="triton", block_size=32)).cuda()
+        net.compile(mode="reduce-overhead", dynamic=False)  # torch's grouped_mm fails here on sm_120: a copy of its offsets to the host during capture
+        idx = torch.randint(2, 32, (6, 32), device="cuda")
+        losses = []
+        for _ in range(3):  # a warmup, the capture, a replay
+            net.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                h, balance, imbalance = net(idx, moe_stats=True)
+            loss = h.float().pow(2).mean() + 0.001 * balance
+            loss.backward()
+            losses.append(float(loss.detach()))
+        self.assertEqual(losses[0], losses[1])
+        self.assertEqual(losses[1], losses[2])
+
+    def test_decoding_one_token_at_a_time_with_triton_experts_matches_the_full_forward(self):
+        torch.manual_seed(17)
+        idx = torch.tensor([[1, 2, 0, 3, 4, 0, 5], [2, 0, 3, 4, 0, 5, 6]], device="cuda")
+        model = Llama(moe_cfg(moe_impl="triton", block_size=8, doc_mask=True)).cuda().eval()
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):  # a token or two per call: far fewer rows than experts
+            cache = [{} for _ in model.blocks]
+            torch.testing.assert_close(model(idx[:, :3], cache).float(), model(idx[:, :3]).float(), atol=5e-2, rtol=5e-2)
+            for stop in range(4, idx.shape[1] + 1):
+                torch.testing.assert_close(model(idx[:, stop - 1 : stop], cache)[:, 0].float(), model(idx[:, :stop])[:, -1].float(), atol=5e-2, rtol=5e-2)
+
+
 class HfDatasetTests(unittest.TestCase):
     def test_a_cached_arrow_file_reads_as_the_rows_of_a_dataset_without_importing_datasets(self):
         import os

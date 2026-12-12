@@ -109,15 +109,24 @@ GROUP_ALIGN = 16  # rows; grouped GEMM wants every expert's group of tokens alig
 class Experts(nn.Module):
     """The routed experts of one layer: SwiGLU MLPs of hidden size `moe_hidden`, their weights stacked in (experts, out, in) tensors.
 
-    `forward` takes the tokens already sorted by expert (one row per token and expert it uses) and the number of rows of
-    each expert. Two ways to apply them, with the same result: a grouped GEMM (one kernel for all experts; the groups are
-    padded to `GROUP_ALIGN` rows in a buffer of static size, so there is no host sync and it compiles), or a loop of one
-    matmul per expert."""
+    Three ways to apply them, with the same result. On CUDA with bf16 the Triton kernels of `gmm.py` run the whole routed MLP of the layer (`routed_triton`: the gather of each token's rows, the experts and the weighted
+    combine, fused; the offsets stay on the device, so no shape depends on the routing, nothing syncs with the host and it compiles, into a CUDA graph too). Otherwise `forward` takes the tokens already sorted by
+    expert (one row per token and expert it uses) and the number of rows of each expert, and applies the experts with torch's `grouped_mm` (the groups padded to `GROUP_ALIGN` rows in a buffer of static size; on an RTX 5070 Ti
+    (sm_120) it is a loop of one GEMM per expert and copies the group offsets to the host, so no CUDA graph) or with a loop of one matmul per expert."""
 
     loop_disabled = False
+    routed = None  # `gmm.routed_mlp`, imported by the first model that can use it, so that a dense model never loads Triton for it
 
     def __init__(self, cfg: Config):
         super().__init__()
+        if cfg.moe_impl in ("auto", "triton") and Experts.routed is None:
+            try:
+                from gmm import routed_mlp
+
+                Experts.routed = staticmethod(routed_mlp)
+            except ImportError:
+                if cfg.moe_impl == "triton":
+                    raise
         if not Experts.loop_disabled:  # `torch.compiler.disable` imports torch._dynamo, a second of startup that a dense model never needs; a model with experts gets it here, before it can be compiled
             Experts.loop = torch.compiler.disable(Experts.loop)  # the split sizes change every batch: compiled, it would recompile each time; this way it is an eager island in the compiled model
             Experts.loop_disabled = True
@@ -128,6 +137,21 @@ class Experts(nn.Module):
         self.w2 = nn.Parameter(torch.empty(e, d, h))  # down
         for w in (self.w1, self.w3, self.w2):  # `Llama` scales w2's init by depth, as it does for the dense MLP's
             nn.init.normal_(w, std=0.02)
+
+    def uses_triton(self, x: torch.Tensor) -> bool:
+        """Whether the experts run on the Triton kernels for activations like `x`: `triton` always (it needs CUDA and bf16 or fp16), `auto` on CUDA with bf16."""
+        if self.impl == "triton":
+            if x.device.type != "cuda" or compute_dtype(x) not in (torch.bfloat16, torch.float16):
+                raise ValueError(f"moe_impl 'triton' needs CUDA and bf16 or fp16 (got {x.device.type}, {compute_dtype(x)})")
+            return True
+        return self.impl == "auto" and Experts.routed is not None and x.device.type == "cuda" and compute_dtype(x) == torch.bfloat16
+
+    def routed_triton(self, x: torch.Tensor, order: torch.Tensor, back: torch.Tensor, weight: torch.Tensor, counts: torch.Tensor, top_k: int) -> torch.Tensor:
+        """x: (tokens, dim); order: the (token, k) slots sorted by expert and back its inverse; weight: (tokens, top_k) routing weights; counts: (experts,) rows per expert. Returns (tokens, dim): the
+        weighted sum of each token's top_k experts, summed in float32 and returned in the compute dtype (the caller rounds to it anyway, and a half-size output is a half-size gradient for the backward kernels to gather)."""
+        dtype = compute_dtype(x)
+        w1, w3, w2 = (w.to(dtype) for w in (self.w1, self.w3, self.w2))
+        return Experts.routed(x.to(dtype), order, back, weight.reshape(-1), counts.cumsum(0).to(torch.int32), w1, w3, w2, top_k, dtype)
 
     def forward(self, x: torch.Tensor, expert: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         """x: (M, dim) rows sorted by expert; expert: (M,) the expert of each row; counts: (experts,) rows per expert."""
@@ -177,12 +201,14 @@ class MoE(nn.Module):
         weight, picked = scores.topk(self.top_k, dim=-1)  # (tokens, top_k)
         picked_flat = picked.reshape(-1)
         order = picked_flat.argsort(stable=True)  # slots (token, k) sorted by expert
-        token = order // self.top_k
         counts = torch.zeros(self.n_experts, dtype=torch.long, device=x.device).scatter_add_(0, picked_flat, torch.ones_like(picked_flat))
-        routed = self.experts(flat_x.index_select(0, token), picked_flat[order], counts)  # (tokens * top_k, dim), in sorted order
         back = torch.empty_like(order).scatter_(0, order, torch.arange(len(order), device=x.device))  # where each slot went
-        routed = routed.index_select(0, back).view(-1, self.top_k, d)
-        y = (routed.float() * weight.unsqueeze(-1)).sum(1).type_as(x)
+        if self.experts.uses_triton(flat_x):
+            y = self.experts.routed_triton(flat_x, order, back, weight, counts, self.top_k).type_as(x)  # gathers, applies the experts and combines in fused kernels
+        else:
+            routed = self.experts(flat_x.index_select(0, order // self.top_k), picked_flat[order], counts)  # (tokens * top_k, dim), in sorted order
+            routed = routed.index_select(0, back).view(-1, self.top_k, d)
+            y = (routed.float() * weight.unsqueeze(-1)).sum(1).type_as(x)
         if self.shared is not None:
             y = y + self.shared(flat_x)
         if stats is not None:
