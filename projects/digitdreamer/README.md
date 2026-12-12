@@ -29,6 +29,11 @@ weights, and `--lr-schedule constant` for no decay.
 | `flow` | Stage 2. Trains the flow on the frozen AE's latents (`--ae-ckpt` is required). Logs `train/loss`, `val/loss`, `test/loss` and a class-by-sample grid every epoch (rows = digits 0-9). Checkpoints the best by `val/loss`. |
 | `sample` | Generates digit grids from a flow checkpoint. |
 
+Speed settings: `--channels-last` stores the convolution weights as NHWC (CUDA only; on by default, no effect on MPS or CPU), and
+`--benchmark` is cuDNN's autotuner. Both stages default to `--deterministic`, which switches the autotuner off, so pass
+`--no-deterministic` to use it. `--matmul-precision` (default `high`) only matters for fp32 matmuls. Compare throughput against
+`perf/steps_per_s` in W&B.
+
 Files:
 - `cli.py`: the one entry point; each command is a short function.
 - `config.py`: every command's settings (`AEConfig` and `FlowConfig` on top of `zoo.training.RunConfig`, plus `SampleConfig`, `PrepareConfig`).
