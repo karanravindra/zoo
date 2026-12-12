@@ -28,6 +28,11 @@ Files:
 - `cli.py`: the one entry point: `prepare` caches the dataset, `train` trains and scores the test set once, with the best checkpoint.
 - `sweeps/lr.yaml`: a W&B sweep over the learning rate (the commands to start it are in the file).
 
+Speed settings (the first two are on by default, and neither changes the model): `--benchmark` is cuDNN's autotuner (off
+whenever `--deterministic` is on), `--channels-last` stores the convolution weights as NHWC (CUDA only; MPS and CPU ignore it),
+and `--matmul-precision` (default `high`) lets fp32 matmuls use TF32 on NVIDIA, which `bf16-mixed` runs never reach.
+Compare throughput with `--no-benchmark` / `--no-channels-last` against `perf/steps_per_s` in W&B.
+
 ## What a run produces
 
 In W&B: the config, git state, `train/`, `val/` and `test/` loss and accuracy, `lr-AdamW`, `perf/steps_per_s`,
