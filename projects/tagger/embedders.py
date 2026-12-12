@@ -82,7 +82,7 @@ class ImageEmbedder:
     def embed(self, paths: list[str], batch_size: int = 64, num_workers: int = 4) -> np.ndarray:
         dl = DataLoader(
             _Images(paths), batch_size=batch_size, num_workers=num_workers,
-            collate_fn=partial(_collate, processor=self.processor),
+            collate_fn=partial(_collate, processor=self.processor), pin_memory=self.device.type == "cuda",
         )  # fmt: skip
         feats = []
         for inputs in tqdm(dl, desc="embedding images"):
