@@ -23,6 +23,13 @@ def save_tasks(name: str, tasks: dict[str, list[str]]) -> None:
     (dataset_dir(name) / "tasks.json").write_text(json.dumps(tasks, indent=2))
 
 
+def rename_class(tasks: dict[str, list[str]], old: str, new: str) -> tuple[dict[str, list[str]], list[str]]:
+    """`tasks` with the tag `old` called `new` in every task's classes (once, if the task had both), and the names of the
+    tasks that changed."""
+    out = {task: list(dict.fromkeys(new if c == old else c for c in classes)) for task, classes in tasks.items()}
+    return out, [task for task in tasks if out[task] != tasks[task]]
+
+
 def labels(tags: pl.DataFrame, classes: list[str], n_items: int) -> tuple[np.ndarray, int]:
     """(the class of each item, "" where unlabeled; the number of items carrying two or more of the classes)."""
     per_item: dict[int, set[str]] = {}

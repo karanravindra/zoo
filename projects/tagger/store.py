@@ -5,6 +5,10 @@
   emb-<model>.npy     (N, D) float32 unit-norm embeddings, row i = item id i
   umap-<model>-....npy (N, 2) UMAP of the embeddings (see projection.py)
   tags.parquet        long format, one row per (id, tag): an item can carry several tags
+  tags.before-merge.parquet   the tags as they were before the latest rename that merged two tags (the one thing a rename cannot undo)
+  tasks.json          the probes' tasks: a name -> the tags used as its classes (see probe.py)
+  decisions.json      the decision models' questions, by decision name (see decide.py)
+  decisions/<decision>.parquet   one row per scored item: `id`, `model`, then a column per answer
 """
 
 import json
