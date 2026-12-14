@@ -4531,6 +4531,15 @@ wheels = [
 ]
 
 [[package]]
+name = "torchao"
+version = "0.18.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/19/55/ed9ad98f0f09d5a1124d09830043d13a39e63539f9590d2bdb6d71cbc4a4/torchao-0.18.0-cp310-abi3-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6540b148e40ba81cbd4de86392225a076a1591146e9cebb099b3b234ba9feebe", size = 3372585, upload-time = "2026-08-03T19:43:10.993Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/4d/485477bb8f05bd501016059c6d8abd742f830cb1b24ab7704e086c7cc35a/torchao-0.18.0-py3-none-any.whl", hash = "sha256:5c2b4485341bf28b7fed2c4fc95b9f298e209f41685350f067de85527a05585e", size = 1369798, upload-time = "2026-08-03T19:43:12.649Z" },
+]
+
+[[package]]
 name = "torchinfo"
 version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4793,6 +4802,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bc/bb/02b0b2e6d69829c12dbc58dcabc89e525f88cc7936cdcee8ae89c76ca3fb/wandb-0.31.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:ba2bc69e062c1b4d7898cd8ff7b579bf261d2895ebced84e95467958dab1c122", size = 21029315, upload-time = "2026-11-21T01:10:00.091Z" },
     { url = "https://files.pythonhosted.org/packages/95/c9/61db514817fd1763146bb026be2ecf833547f1a1287c98441bfe0f95defa/wandb-0.31.2-py3-none-win_amd64.whl", hash = "sha256:07e67ac5c14aa43d6dea150a6100df479b47f9092c384b730b1f3407d1fdd542", size = 20127113, upload-time = "2026-11-21T01:10:03.059Z" },
     { url = "https://files.pythonhosted.org/packages/44/62/d411678a59d543fac18bcb3db5f4abeca498209fff95916d06680b1cac72/wandb-0.31.2-py3-none-win_arm64.whl", hash = "sha256:81663b302e0f4e6092f8131543819d268f1cc7edfbeb0a9f989e835a54430927", size = 18434495, upload-time = "2026-11-21T01:10:05.791Z" },
+]
+
+[[package]]
+name = "wandb-workspaces"
+version = "0.4.14"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "wandb" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/58/4b/67d79b408443bc70b94031cfe35f20ff14a53cb32a66d4056a283432de32/wandb_workspaces-0.4.14.tar.gz", hash = "sha256:1eaef22fac87c99249fea4bb9465c7dd298eb45584652a9689149954d2b1e966", size = 312311, upload-time = "2026-12-03T17:59:26.694Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8a/cc/edd9e908b308404b9c0cbab2b8f79c7db2085422a09adb2e42c2f690d2bb/wandb_workspaces-0.4.14-py3-none-any.whl", hash = "sha256:4309007d8602b0c2d6f8b2d4d11174a2d17c252c642156c4e085a47ffd5d58aa", size = 119215, upload-time = "2026-12-03T17:59:25.199Z" },
 ]
 
 [[package]]
@@ -5300,6 +5322,8 @@ dependencies = [
 [package.dev-dependencies]
 gpt = [
     { name = "lm-eval" },
+    { name = "torchao" },
+    { name = "wandb-workspaces" },
 ]
 ledger = [
     { name = "accelerate" },
@@ -5349,7 +5373,11 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-gpt = [{ name = "lm-eval", specifier = ">=0.4.13" }]
+gpt = [
+    { name = "lm-eval", specifier = ">=0.4.13" },
+    { name = "torchao", specifier = ">=0.18.0" },
+    { name = "wandb-workspaces", specifier = ">=0.4.14" },
+]
 ledger = [
     { name = "accelerate", specifier = ">=1.15.0" },
     { name = "bitsandbytes", specifier = ">=0.50.2" },
