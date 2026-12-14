@@ -1,6 +1,6 @@
 # Scaling study (2026-12-13)
 
-Aspect 64 (dim = 64·L), L=4-12 (8M-126M params), FineWeb-Edu-5B, vocab 16,384, block 2048 + doc mask, batch 16,384 tokens, AdamW (wd 0.1, β2 0.95, clip 1), EMA 0.999, no warmup, LR = 2e-3 × mult × 256/dim, one RTX 5070 Ti. Recipe: constant-LR trunk to 16 tokens/param, then a 20% linear cooldown (`sweeps/lr.sh`). 50 runs in W&B project `gpt`, ~21 GPU-hours. Per-run table: `/mnt/ai/zoo/nvfp4/scratch/analysis/runs_summary.csv` (outside the repo). `figures.py` redraws the figures and prints the result, recipe and eval tables (`uv run --group gpt projects/gpt/notes/figures.py`).
+Aspect 64 (dim = 64·L), L=4-12 (8M-126M params), FineWeb-Edu-5B, vocab 16,384, block 2048 + doc mask, batch 16,384 tokens, AdamW (wd 0.1, β2 0.95, clip 1), EMA 0.999, no warmup, LR = 2e-3 × mult × 256/dim, one RTX 5070 Ti. Recipe: constant-LR trunk to 16 tokens/param, then a 20% linear cooldown (`sweeps/lr.sh`). 68 runs in W&B project `gpt`, ~27 GPU-hours. Per-run table of the 50 dense runs: `/mnt/ai/zoo/nvfp4/scratch/analysis/runs_summary.csv` (outside the repo). `figures.py` redraws the figures and prints the result, recipe, eval and MoE tables (`uv run --group gpt projects/gpt/notes/figures.py`).
 
 | W&B group | runs | cells |
 |---|---|---|
@@ -8,6 +8,7 @@ Aspect 64 (dim = 64·L), L=4-12 (8M-126M params), FineWeb-Edu-5B, vocab 16,384, 
 | `anneal` | 5 | the same with a cosine decay |
 | `lr` | 26 | trunk + cooldown pairs: L=6 at ×0.25-1.0 (two replicates at ×0.5), L=8 at ×0.35-1.0, L=10 and 12 at ×0.65 in fp8 |
 | `tpp` | 14 | trunk + cooldown pairs, ×0.7: L=4 at 5/10/20/40 tokens/param, L=6 at 5/10/40 (its 20 is in `lr`) |
+| `moe` | 18 | trunk + cooldown pairs, ×0.7 unless noted: L=4, 6, 8 with 32 experts; L=6 with 8, 16, 64 experts, LR ×0.5 and ×1.0, balance weight 0.01 |
 
 ## Result
 Val loss after the cooldown, 20 tokens/param:
@@ -88,8 +89,54 @@ Scale helps equally at every position ≥ 64, and long context (128 → 1024+) i
 ![Val bits per byte by token position, by size](assets/context.png)
 
 ### Stability
-No divergence or validation regression in 50 runs.
+No divergence or validation regression in 68 runs.
+
+## MoE vs dense
+`sweeps/moe.sh` (group `moe`, W&B view "MoE vs dense"): 32 routed experts (0.25× the MLP width each), top-3 + 1 shared, first layer dense. Active parameters and FLOPs per token match the dense model within 0.5%; same steps, tokens, recipe, LR ×0.7; one seed; 18 runs, ~5.5 GPU-hours.
+
+Val loss after the cooldown, 20 tokens/active param:
+
+| L | active / all params | dense val loss | MoE val loss | gain | dense-equivalent size | gain per active-param doubling, dense / MoE | steps/s dense → MoE (time per step) |
+|---|---|---|---|---|---|---|---|
+| 4 | 8.4M / 25.5M | 3.814 | 3.684 | +0.130 | 11.3M (1.34x params, 1.8x FLOPs) |  | - |
+| 6 | 20.5M / 84.7M | 3.421 | 3.293 | +0.128 | 29.2M (1.42x params, 2.0x FLOPs) | 0.31 / 0.30 | 22.2 → 17.9 (x1.24) |
+| 8 | 42.1M / 201.7M | 3.163 | 3.047 | +0.116 | 62.5M (1.49x params, 2.2x FLOPs) | 0.25 / 0.24 | 12.1 → 9.2 (x1.32) |
+
+![Val loss of dense and MoE models against active and against all parameters](assets/moe.png)
+
+- **Constant offset, same rate:** 0.12-0.13 lower at L=4-8; a dense model needs 1.3-1.5× the active parameters (1.8-2.2× the FLOPs) to match.
+- **Per FLOP, not per parameter:** 3-5× the parameters; the L=8 MoE (202M) trails dense L=12 (126M, 2.850). A step takes 1.24-1.32× as long.
+- **LR:** ×0.5 beats ×0.7 by 0.013 (dense: a tie) and is the bracket's edge, so the offset is understated.
+- **Experts** have diminishing returns (0.05, 0.03, 0.02 per doubling); **balance weight 0.01** cuts the imbalance 1.07 → 0.24 at no loss cost: use it.
+- **Downstream** follows val bpb: at equal bpb MoE is within 0.6 sd of the dense line except LAMBADA (-1.7 sd; 9 of 9 MoE models below it, 0 of 5 dense finals). The other 7 tasks differ by at most 1.3 se.
+
+L=6 cells (gain over the dense model at the same LR):
+
+| L=6 cell | val loss | gain over dense (same LR) | all params | steps/s | router imbalance |
+|---|---|---|---|---|---|
+| dense, LR x0.7 | 3.421 | - | 20.5M | 22.2 | - |
+| LR x0.5 | 3.280 | +0.141 | 84.7M | 17.9 | 0.95 |
+| base: 32 experts, LR x0.7 | 3.293 | +0.128 | 84.7M | 17.9 | 1.07 |
+| LR x1.0 | 3.316 | +0.146 | 84.7M | 17.9 | 0.90 |
+| 8 experts | 3.378 | +0.043 | 31.5M | 20.6 | 0.31 |
+| 16 experts | 3.327 | +0.094 | 49.2M | 19.7 | 0.62 |
+| 64 experts | 3.274 | +0.146 | 155.5M | 14.9 | 2.11 |
+| balance weight 0.01 | 3.294 | +0.127 | 84.7M | 17.9 | 0.24 |
+
+Full evals, MoE minus dense (+ = MoE ahead; `*` = over 2 se; last two columns: distance from the dense score-vs-bpb line in its scatter sd):
+
+| task | L=4 | L=6 | L=8 | dense L=4 → 8 | at equal val bpb, in sd: MoE | dense |
+|---|---|---|---|---|---|---|
+| wikitext (bpb) | +0.044 | +0.054 | +0.041 | +0.224 | +0.2 | -0.6 |
+| CBT common nouns | +0.027 | +0.037 | +0.018 | +0.164 | -0.2 | +0.0 |
+| LAMBADA | +0.009 | +0.005 | -0.003 | +0.092 | -1.7 | +0.1 |
+| pg19 (bpb) | +0.023 | +0.083 | +0.032 | +0.198 | +0.4 | +0.0 |
+| BLiMP | +0.016* | +0.019* | +0.004 | +0.089 | -0.6 | -0.3 |
+| LAMA | +0.006 | +0.043* | +0.026* | +0.113 | +0.0 | -0.1 |
+| CBT named entities | +0.034 | +0.010 | +0.022 | +0.134 | +0.1 | +0.3 |
+| ARC-easy | -0.005 | +0.019 | +0.027 | +0.061 | +0.0 | -0.1 |
+| SciQ | +0.006 | -0.021 | +0.037 | +0.061 | +0.0 | +0.6 |
 
 ## Open
-Untested: seeds beyond one L=6 pair, LR at L=4 and L≥10, bf16 at L≥10, batch size, weight decay, β2, LR at other tokens/param (the tpp sweep used ×0.7).
-Proposed, not run (cheapest first): equal-FLOPs check at 1.46e17 (L=8 at 10 tokens/param, L=10 at 3, against L=6 at 40: 3.329); L=10 at ×0.85; cooldown fraction at L=6 (10/30/40%).
+Untested: seeds beyond one L=6 pair, LR at L=4 and L≥10, bf16 at L≥10, batch size, weight decay, β2, LR at other tokens/param (the tpp sweep used ×0.7). MoE: LR below ×0.5, tokens/param other than 20, L≥10, top-k, shared experts, seeds.
+Proposed, not run (cheapest first): equal-FLOPs check at 1.46e17 (L=8 at 10 tokens/param, L=10 at 3, against L=6 at 40: 3.329); L=10 at ×0.85; cooldown fraction at L=6 (10/30/40%); MoE LR ×0.35/×0.25 at L=6 and ×0.5/×0.35 at L=4 (~1.3 GPU-h); MoE at 5/10/40 tokens/param at L=4, 6 (~1.7 GPU-h).

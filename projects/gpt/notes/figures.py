@@ -2,17 +2,20 @@
 
     uv run --group gpt projects/gpt/notes/figures.py      # PNGs into notes/assets/, markdown tables and fits on stdout
 
-CPU only. Reads `<runs root>/gpt/<run>/{config.json, csv/metrics.csv, eval.json}`. The run names below belong to the
-2026-12-13 study, so a new study needs new names. Light surface; ordered series (budgets, sizes) use the blue ramp,
-everything else one accent plus grey.
+CPU only. Reads `<runs root>/gpt/<run>/{config.json, csv/metrics.csv, eval.json}` (eval.json is the latest full eval) and
+counts parameters with the project's own `Config`. The run names below belong to the 2026-12-13 study, so a new study
+needs new names. Light surface; ordered series (budgets, sizes) use the blue ramp, everything else one accent plus grey.
 """
 
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 import re
+import sys
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +53,19 @@ COOLDOWNS = [  # (L, trunk at 0.8 D, final at D): the cooldown is the last 20% o
     (10, "lr-a64-l10-t16-b2048-x0.65-fp8-trunk", "lr-a64-l10-t20-b2048-x0.65-fp8"),
     (12, "lr-a64-l12-t16-b2048-x0.65-fp8-trunk", "lr-a64-l12-t20-b2048-x0.65-fp8"),
 ]
+MOE = {L: f"moe-a64-l{L}-e32k3s1-t20-b2048-x0.7" for L in (4, 6, 8)}  # MoE finals at 20 tokens/param: 32 experts, top-3 + 1 shared
+MOE_E6 = {E: f"moe-a64-l6-e{E}k3s1-t20-b2048-x0.7" for E in (8, 16, 32, 64)}  # L=6 at 8-64 experts
+MOE_L6 = [  # (cell, MoE run, dense final to compare with): the L=6 cells around the base one (32 experts, LR x0.7, balance weight 0.001)
+    ("LR x0.5", "moe-a64-l6-e32k3s1-t20-b2048-x0.5", "lr-a64-l6-t20-b2048-x0.5"),
+    ("base: 32 experts, LR x0.7", MOE[6], FINAL[6]),
+    ("LR x1.0", "moe-a64-l6-e32k3s1-t20-b2048-x1.0", "lr-a64-l6-t20-b2048-x1.0"),
+    ("8 experts", MOE_E6[8], FINAL[6]),
+    ("16 experts", MOE_E6[16], FINAL[6]),
+    ("64 experts", MOE_E6[64], FINAL[6]),
+    ("balance weight 0.01", "moe-a64-l6-e32k3s1-t20-b2048-x0.7-aux0.01", FINAL[6]),
+]
+MOE_FINALS = list(dict.fromkeys([*MOE.values(), *(n for _, n, _ in MOE_L6)]))  # the nine MoE models of the study
+SPEED_SKIP = {FINAL[4]}  # its steps/s is not comparable with the MoE run's (it did not have the GPU to itself)
 BUDGETS = (6e16, 1e17, 2e17)  # FLOPs where the best size has a smaller and a larger neighbour among the trained sizes
 POS = ["0-32", "32-64", "64-128", "128-256", "256-512", "512-1024", "1024-2048"]  # token positions in the window
 TASKS = {  # eval task -> (name, metric)
@@ -80,7 +96,8 @@ class Figures:
 
 
 def load(root: Path) -> dict[str, dict]:
-    """name -> run: config fields, validation curve [(step, tokens, loss, flops)] and the full eval (None if unscored)."""
+    """name -> run: config fields, validation curve [(step, tokens, loss, flops)], the full eval (None if unscored), median
+    steps/s and, for a MoE run, the router's load imbalance ((busiest expert - mean) / mean, 0 = even)."""
     runs = {}
     for d in sorted(root.glob("*/")):
         try:
@@ -95,11 +112,15 @@ def load(root: Path) -> dict[str, dict]:
         if not val or cfg.get("block_size") != 2048:
             continue
         ev = json.loads((d / "eval.json").read_text()) if (d / "eval.json").exists() else None
+        col = lambda k: [float(r[k]) for r in rows if r.get(k)]  # noqa: E731
+        speed, imb = col("perf/steps_per_s"), col("train/moe_imbalance")
         mult = re.search(r"-x([0-9.]+?)(?:-|$)", cfg["name"])
         runs[cfg["name"]] = dict(
             name=cfg["name"], group=cfg.get("group"), L=cfg["n_layers"], cooldown=cfg.get("cooldown") or 0,
             fp8=cfg.get("fp8", "off"), mult=float(mult.group(1)) if mult else None, trunk=cfg["name"].endswith("-trunk"),
-            val=[(s + 1, t, l, f) for s, t, l, f in val], ev=ev, loss=val[-1][2], steps=val[-1][0] + 1,
+            val=[(s + 1, t, l, f) for s, t, l, f in val], ev=ev, loss=val[-1][2], steps=val[-1][0] + 1, cfg=cfg,
+            moe=cfg.get("moe_experts") or 0, steps_per_s=float(np.median(speed)) if speed else None,
+            imbalance=float(np.mean(imb[-50:])) if imb else None,  # router stats over the last 50 logged steps
         )
     return runs
 
@@ -159,6 +180,32 @@ def cooldown_points(runs: dict) -> list[tuple[int, int, float]]:
         slope = float(np.interp(np.log(v[-1, 1] / 2), np.log(v[:, 1]), v[:, 2])) - v[-1, 2]
         rows.append((L, b["cooldown"], (a["loss"] - b["loss"]) - slope * np.log2(1.25)))
     return rows
+
+
+@cache
+def project_config():
+    """The project's `Config` class, loaded by path (this script lives in a subfolder): it counts the parameters."""
+    spec = importlib.util.spec_from_file_location("gpt_config", Path(__file__).resolve().parents[1] / "config.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["gpt_config"] = module  # dataclasses resolve string annotations through sys.modules
+    spec.loader.exec_module(module)
+    return module.Config
+
+
+def params(run: dict) -> tuple[int, int]:
+    """(all, active) parameters of a run's model: what the optimizer holds, and what one token uses."""
+    cfg = project_config()(**run["cfg"])
+    return cfg.n_params, cfg.n_params_active
+
+
+def dense_equivalent(runs: dict, loss: float) -> tuple[float, float] | None:
+    """The dense (parameters, training FLOPs) whose final loss equals `loss`, linear in log2 between the dense finals
+    (same recipe, 20 tokens/param); None outside the ladder."""
+    pts = sorted((runs[FINAL[L]]["loss"], np.log2(params(runs[FINAL[L]])[0]), np.log2(runs[FINAL[L]]["ev"]["flops"])) for L in SIZES)
+    ys, xs, fs = (np.array(v) for v in zip(*pts))
+    if not ys[0] <= loss <= ys[-1]:
+        return None
+    return float(2 ** np.interp(loss, ys, xs)), float(2 ** np.interp(loss, ys, fs))
 
 
 # ---------------------------------------------------------------- drawing
@@ -327,6 +374,46 @@ def fig_context(runs: dict, out: Path) -> None:
     save(fig, out / "context.png")
 
 
+def fig_moe(runs: dict, out: Path) -> None:
+    dense = [(params(runs[FINAL[L]])[0] / 1e6, runs[FINAL[L]]["loss"]) for L in SIZES]
+    moe = [(*(n / 1e6 for n in params(runs[MOE[L]])), runs[MOE[L]]["loss"]) for L in MOE]  # (all, active, loss)
+    sweep = [(params(runs[MOE_E6[E]])[0] / 1e6, runs[MOE_E6[E]]["loss"], E) for E in MOE_E6]
+    eq = dense_equivalent(runs, moe[-1][2])[0] / 1e6  # the dense size with the L=8 MoE's loss
+    fig, axes = canvas(900, 500, "MoE is ahead per FLOP, behind per parameter",
+                       "Val loss of the annealed finals, 20 tokens/param. MoE: 32 experts, top-3 + 1 shared, first layer dense.\n"
+                       "Left: against the parameters a token uses (equal FLOPs to dense). Right: against all parameters.",
+                       cols=2, top=100, bottom=98, left=60, gap=44)
+    line(axes[1], [s[0] for s in sweep], [s[1] for s in sweep], RAMP5[0], dots=False)  # drawn first: the ladder's dots sit on it
+    for ax, i in zip(axes, (1, 0)):  # x is the active (1) or the total (0) parameters of a MoE
+        line(ax, *zip(*dense), MUTED)
+        line(ax, [m[i] for m in moe], [m[2] for m in moe], BLUE)
+        ax.plot(sorted([eq, moe[-1][i]]), [moe[-1][2]] * 2, color=MUTED, lw=1.5 * PX, dashes=(4.0, 2.67), zorder=1)
+    for d, m in zip(dense, moe):  # equal-FLOPs pairs
+        axes[0].plot([d[0], m[1]], [d[1], m[2]], "-", color=AXIS, lw=1 * PX, zorder=1)
+    for n, loss, E in sweep:
+        if E != 32:  # 32 is the ladder's L=6 point
+            axes[1].plot([n], [loss], "D", color=RAMP5[0], ms=MS - 1, mew=RING, mec=SURFACE, zorder=3)
+            axes[1].annotate(f"{E}", (n, loss), xytext=(0, 9), textcoords="offset points", ha="center", color=MUTED, fontsize=8.8)
+        else:
+            axes[1].annotate(f"{E}", (n, loss), xytext=(-9, -14), textcoords="offset points", ha="right", color=MUTED, fontsize=8.8)
+    note = dict(color=MUTED, fontsize=8.8, ha="left", va="bottom")
+    axes[0].text(0.03, 0.04, f"dashed: a dense model with the L=8 MoE's\nloss, {eq / moe[-1][1]:.1f}x its active parameters", transform=axes[0].transAxes, **note)
+    axes[1].text(0.03, 0.04, f"dashed: a dense model with the L=8 MoE's\nloss; the MoE holds {moe[-1][0] / eq:.1f}x its parameters", transform=axes[1].transAxes, **note)
+    axes[0].set_title("loss against active parameters", color=INK, fontsize=9.5, loc="left", pad=10)
+    axes[1].set_title("loss against all parameters", color=INK, fontsize=9.5, loc="left", pad=10)
+    for ax in axes:
+        ax.set_xscale("log")
+        ax.set_xlim(6, 280)
+        ax.set_ylim(2.75, 3.9)
+        ticks(ax.xaxis, [8, 16, 32, 64, 128, 256], lambda v: f"{v:g}M")
+        ticks(ax.yaxis, [2.8, 3.0, 3.2, 3.4, 3.6, 3.8], lambda v: f"{v:.1f}")
+        ax.set_xlabel("parameters", color=MUTED, fontsize=9, labelpad=8)
+    axes[0].set_ylabel("val loss", color=MUTED, fontsize=9, labelpad=8)
+    legend(fig, [key(MUTED, "dense, L=4-12"), key(BLUE, "MoE, L=4-8"), key(RAMP5[0], "MoE at L=6 with 8, 16, 32, 64 experts (labelled)", "D")],
+           loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.0))
+    save(fig, out / "moe.png")
+
+
 # ---------------------------------------------------------------- tables
 
 
@@ -357,22 +444,90 @@ def table_ladder(runs: dict) -> list[str]:
     return out
 
 
-def table_downstream(runs: dict) -> list[str]:
-    fin = {L: runs[FINAL[L]] for L in SIZES}
-    models = [r for r in runs.values() if metric(r, "val", "bpb") is not None and metric(r, "val", "bpb") < 1.45]
+def task_fits(runs: dict) -> tuple[dict, int]:
+    """Per task, over the dense runs with a full eval and a val bpb under 1.45: the line score ~ val bpb as (coefficients,
+    scatter sd around it, separation = score change over their bpb range / scatter), and the number of runs."""
+    models = [r for r in runs.values() if not r["moe"] and metric(r, "val", "bpb") is not None and metric(r, "val", "bpb") < 1.45]
     x = np.array([metric(r, "val", "bpb") for r in models])
-    rows = []
-    for task, (name, m) in TASKS.items():
+    fits = {}
+    for task, (_, m) in TASKS.items():
         y = np.array([metric(r, task, m) for r in models], float)
         coef = np.polyfit(x, y, 1)
         sd = np.std(y - np.polyval(coef, x), ddof=2)
-        sep = abs(coef[0]) * (x.max() - x.min()) / sd
+        fits[task] = (coef, sd, abs(coef[0]) * (x.max() - x.min()) / sd)
+    return fits, len(models)
+
+
+def table_downstream(runs: dict) -> list[str]:
+    fin = {L: runs[FINAL[L]] for L in SIZES}
+    fits, n = task_fits(runs)
+    rows = []
+    for task, (name, m) in TASKS.items():
+        sep = fits[task][2]
         chance, se = metric(fin[12], task, "chance", 0.0), metric(fin[12], task, m + "_se")
         v = [metric(fin[L], task, m) for L in SIZES]
         cells = (f"{chance:.3f}", f"{(v[-1] - chance) / se:.1f}") if se else ("-", "-")  # losses have no chance level
         rows.append((sep, f"| {name} | {cells[0]} | " + " | ".join(f"{a:.3f}" for a in v) + f" | {cells[1]} | {sep:.0f} |"))
-    out = [f"| task | chance | L=4 | L=6 | L=8 | L=10 | L=12 | z at L=12 | separation ({len(models)} runs) |", "|---|---|---|---|---|---|---|---|---|"]
+    out = [f"| task | chance | L=4 | L=6 | L=8 | L=10 | L=12 | z at L=12 | separation ({n} runs) |", "|---|---|---|---|---|---|---|---|---|"]
     return out + [r for _, r in sorted(rows, reverse=True)]
+
+
+def table_moe(runs: dict) -> list[str]:
+    out = ["| L | active / all params | dense val loss | MoE val loss | gain | dense-equivalent size | gain per active-param doubling, dense / MoE | steps/s dense → MoE (time per step) |", "|---|---|---|---|---|---|---|---|"]
+    prev = None
+    for L, name in MOE.items():
+        d, m = runs[FINAL[L]], runs[name]
+        total, active = params(m)
+        eq = dense_equivalent(runs, m["loss"])
+        eq_cell = f"{eq[0] / 1e6:.1f}M ({eq[0] / active:.2f}x params, {eq[1] / m['ev']['flops']:.1f}x FLOPs)" if eq else "-"
+        gains = "" if prev is None else f"{(prev[0] - d['loss']) / np.log2(active / prev[2]):.2f} / {(prev[1] - m['loss']) / np.log2(active / prev[2]):.2f}"
+        speed = "-" if d["name"] in SPEED_SKIP else f"{d['steps_per_s']:.1f} → {m['steps_per_s']:.1f} (x{d['steps_per_s'] / m['steps_per_s']:.2f})"
+        out.append(f"| {L} | {active / 1e6:.1f}M / {total / 1e6:.1f}M | {d['loss']:.3f} | {m['loss']:.3f} | {d['loss'] - m['loss']:+.3f} | {eq_cell} | {gains} | {speed} |")
+        prev = (d["loss"], m["loss"], active)
+    return out
+
+
+def table_moe_cells(runs: dict) -> list[str]:
+    d = runs[FINAL[6]]
+    out = ["| L=6 cell | val loss | gain over dense (same LR) | all params | steps/s | router imbalance |", "|---|---|---|---|---|---|",
+           f"| dense, LR x0.7 | {d['loss']:.3f} | - | {params(d)[0] / 1e6:.1f}M | {d['steps_per_s']:.1f} | - |"]
+    for label, name, dense in MOE_L6:
+        r = runs[name]
+        out.append(f"| {label} | {r['loss']:.3f} | {runs[dense]['loss'] - r['loss']:+.3f} | {params(r)[0] / 1e6:.1f}M | {r['steps_per_s']:.1f} | {r['imbalance']:.2f} |")
+    return out
+
+
+def table_moe_downstream(runs: dict) -> list[str]:
+    """MoE against dense on the tasks that separate the dense runs (separation >= 10). The first columns read positive = MoE
+    ahead (bits per byte flipped). "At equal val bpb": the models' distance from the dense score-vs-bpb line in scatter sds of
+    that line, averaged over L=4, 6, 8 (0 = scores like a dense model of equal val bpb; the dense finals show how far the
+    line itself is off at these sizes)."""
+    fits, _ = task_fits(runs)
+    out = ["| task | L=4 | L=6 | L=8 | dense L=4 → 8 | at equal val bpb, in sd: MoE | dense |", "|---|---|---|---|---|---|---|"]
+    stray = []  # (MoE distance in sd, task, MoE models below the line, dense finals below it)
+    for task in sorted(TASKS, key=lambda t: -fits[t][2]):
+        coef, sd, sep = fits[task]
+        if sep < 10:
+            continue
+        name, m = TASKS[task]
+        sign = -1 if m == "bpb" else 1
+        resid = lambda r: sign * (metric(r, task, m) - np.polyval(coef, metric(r, "val", "bpb")))  # noqa: E731
+        cells = []
+        for L in MOE:
+            d, o = runs[FINAL[L]], runs[MOE[L]]
+            delta = sign * (metric(o, task, m) - metric(d, task, m))
+            se = [metric(r, task, m + "_se") for r in (d, o)]
+            cells.append(f"{delta:+.3f}" + ("*" if all(se) and abs(delta) > 2 * np.hypot(*se) else ""))  # * = over 2 se, the two models unpaired
+        gain = sign * (metric(runs[FINAL[8]], task, m) - metric(runs[FINAL[4]], task, m))
+        far = [round(np.mean([resid(runs[n]) for n in names]) / sd, 1) + 0.0 for names in (MOE.values(), [FINAL[L] for L in MOE])]  # + 0.0: no "-0.0"
+        stray.append((far[0], name, sum(resid(runs[n]) < 0 for n in MOE_FINALS), sum(resid(runs[FINAL[L]]) < 0 for L in SIZES)))
+        out.append(f"| {name.replace(', lower is better', '')} | " + " | ".join(cells) + f" | {gain:+.3f} | {far[0]:+.1f} | {far[1]:+.1f} |")
+    far, name, below_moe, below_dense = min(stray)
+    left = [t for t in TASKS if fits[t][2] < 10]
+    worst = max(abs(metric(runs[MOE[L]], t, TASKS[t][1]) - metric(runs[FINAL[L]], t, TASKS[t][1])) / np.hypot(*(metric(runs[n], t, TASKS[t][1] + "_se") for n in (MOE[L], FINAL[L])))
+                for t in left for L in MOE)
+    return out + ["", f"furthest below the dense line: {name} ({far:+.1f} sd): {below_moe} of {len(MOE_FINALS)} MoE models are below it, {below_dense} of {len(SIZES)} dense finals",
+                  f"left out (separation < 10): {', '.join(TASKS[t][0] for t in left)}; their largest MoE-dense difference is {worst:.1f} se (unpaired)"]
 
 
 def main(cfg: Figures) -> None:
@@ -382,6 +537,7 @@ def main(cfg: Figures) -> None:
     fig_lr(runs, cfg.out)
     slope, breakeven = fig_cooldown(runs, cfg.out)
     fig_context(runs, cfg.out)
+    fig_moe(runs, cfg.out)
     if cfg.tables:
         print(f"\ncooldown fit: net gain = {slope:.4f} x log2(steps / {breakeven:,.0f})")
         prof = profiles(runs)
@@ -389,7 +545,9 @@ def main(cfg: Figures) -> None:
         print("loss penalty of 20 tokens/param by budget: " + ", ".join(f"{p['C']:.0e}: {p['penalty']:.3f}" for p in prof))
         slope = np.polyfit(np.log10([p["C"] for p in prof]), [p["best"] for p in prof], 1)[0]
         print(f"best loss falls {-slope:.3f} per 10x FLOPs over these budgets, so the penalty is worth x{10 ** (np.mean([p['penalty'] for p in prof]) / -slope):.2f} compute")
-        for title, lines in (("result", table_result(runs)), ("ladder", table_ladder(runs)), ("downstream", table_downstream(runs))):
+        for title, lines in (("result", table_result(runs)), ("ladder", table_ladder(runs)), ("downstream", table_downstream(runs)),
+                             ("moe", table_moe(runs)), ("moe cells", table_moe_cells(runs)),
+                             ("moe downstream", table_moe_downstream(runs))):
             print(f"\n## {title}\n" + "\n".join(lines))
 
 
