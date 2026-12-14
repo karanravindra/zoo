@@ -26,7 +26,7 @@ class Layer(nn.Module):
     def __init__(self, H: int):
         super().__init__()
         self.nh = H // HEAD_DIM
-        self.nkv = max(1, self.nh // 3)
+        self.nkv = next(n for n in range(max(1, self.nh // 3), 0, -1) if self.nh % n == 0)  # about 3 query heads per kv head, and it divides: 9 -> 3, 16 -> 4
         inter = round(8 * H / 3 / 64) * 64
         self.norm1, self.norm2 = nn.RMSNorm(H), nn.RMSNorm(H)
         self.q = nn.Linear(H, self.nh * HEAD_DIM, bias=False)
