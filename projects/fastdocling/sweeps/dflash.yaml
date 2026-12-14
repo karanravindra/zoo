@@ -1,0 +1,25 @@
+# DFlash on granite-docling-v2-500m over draft length and depth. The shipped MTP heads average 3.0 tokens per pass (accept_len ~2.0),
+# so a drafter must clear that to matter. A DFlash layer at the 500M's width is ~11M parameters, so start shallow. Create it once, then start agents:
+#   uv run wandb sweep --project fastdocling projects/fastdocling/sweeps/dflash.yaml
+#   uv run wandb agent <entity>/fastdocling/<sweep id>
+# Compare on val/accept_len, then confirm speed with `bench` (a deeper drafter can lose on wall-clock).
+program: projects/fastdocling/cli.py
+method: grid
+metric:
+  name: val/accept_len
+  goal: maximize
+parameters:
+  drafter:
+    value: dflash
+  k:
+    values: [4, 8, 12]
+  n_layers:
+    values: [1, 2, 3]
+  group:
+    value: dflash-sweep
+command:
+  - uv
+  - run
+  - ${program}
+  - train
+  - ${args}

@@ -16,8 +16,8 @@ import torch
 from transformers import AutoProcessor, DynamicCache
 
 from config import BenchConfig
-from module import LitDrafter, load_target
-from pages import load_pages
+from module import LitDrafter, load_target, target_embed
+from pages import is_v2, load_pages
 
 from zoo.training import load_module
 from zoo.utils.device import get_device
@@ -100,7 +100,8 @@ def run_bench(cfg: BenchConfig) -> list[dict]:
     processor = AutoProcessor.from_pretrained(cfg.target)
     eos = target.generation_config.eos_token_id
     eos = set(eos if isinstance(eos, list) else [eos])
-    embed = target.get_input_embeddings()
+    embed = target_embed(target)
+    v2 = is_v2(cfg.target)
 
     drafters = []  # (label, drafter, feature layers, trained k)
     for path in cfg.ckpts:
@@ -113,12 +114,14 @@ def run_bench(cfg: BenchConfig) -> list[dict]:
 
     records = []
     for task in cfg.tasks:
-        images, prompt = load_pages(task, cfg.data, cfg.n_pages)
+        images, prompt = load_pages(task, cfg.data, cfg.n_pages, cfg.target, cfg.prompt)
         text = processor.apply_chat_template([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}],
                                              add_generation_prompt=True)
         encs = []
         for im in images:
             enc = processor(text=[text], images=[[im]], return_tensors="pt").to(device)
+            if v2 and bool(target.model.predict_fine_route(enc["pixel_values"].to(dtype), enc["pixel_attention_mask"])[0]):
+                enc = processor(text=[text], images=[[im]], return_tensors="pt", fine_route=True).to(device)  # as deployed: the router picks the route
             enc["pixel_values"] = enc["pixel_values"].to(dtype)
             encs.append(dict(enc))
         decode_plain(target, encs[0], eos, 16, device)  # warm-up (kernels, allocator), not timed
