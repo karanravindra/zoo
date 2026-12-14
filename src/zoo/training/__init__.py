@@ -10,7 +10,7 @@ _EXPORTS = {
     "RunConfig": "config",
     "load_module": "media", "log_images": "media",
     "make_scheduler": "schedule",
-    "compile_": "trainer", "make_trainer": "trainer",
+    "channels_last_": "trainer", "compile_": "trainer", "make_trainer": "trainer",
 }  # fmt: skip
 
 __all__ = sorted(_EXPORTS)

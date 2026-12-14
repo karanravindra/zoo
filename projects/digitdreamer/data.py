@@ -51,7 +51,7 @@ class ImageData(L.LightningDataModule):
     def _loader(self, ds: Dataset, train: bool) -> DataLoader:
         n = self.cfg.num_workers
         return DataLoader(ds, batch_size=self.cfg.batch_size, shuffle=train, drop_last=train, num_workers=n,
-                          persistent_workers=n > 0 and train, pin_memory=True)
+                          persistent_workers=n > 0 and train, pin_memory=torch.cuda.is_available())
 
     def train_dataloader(self) -> DataLoader:
         return self._loader(self.train_ds, True)

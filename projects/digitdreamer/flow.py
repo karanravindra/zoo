@@ -17,7 +17,7 @@ from ae import LATENT_SIZE, build_ae
 from config import AEConfig, FlowConfig
 
 from zoo import data
-from zoo.training import compile_, log_images, make_scheduler
+from zoo.training import channels_last_, compile_, log_images, make_scheduler
 
 SAMPLES_PER_CLASS = 10  # in the sample grids logged each epoch
 
@@ -126,7 +126,11 @@ class LitFlow(L.LightningModule):
         return self
 
     def setup(self, stage: str) -> None:
-        if self.cfg.compile and stage == "fit":
+        if stage != "fit":
+            return
+        if self.cfg.channels_last:
+            channels_last_(self.flow, self.device)
+        if self.cfg.compile:
             compile_(self.flow)
 
     def on_fit_start(self) -> None:

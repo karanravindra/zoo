@@ -1,6 +1,6 @@
 """fastdocling: draft models for faster granite-docling decoding (speculative decoding), mainly on Apple silicon.
 
-  uv run projects/fastdocling/cli.py prepare [flags]                  self-distill the target's DocTags over page images (vLLM, GPU)
+  uv run projects/fastdocling/cli.py prepare [flags]                  self-distill the target's page markup (DocLang) over page images (vLLM, GPU)
   uv run projects/fastdocling/cli.py train --drafter mtp [flags]      train a drafter on the frozen target's hidden states
   uv run projects/fastdocling/cli.py bench <ckpt> [<ckpt> ...]        speed-up and exactness of each drafter, in and out of domain
   uv run projects/fastdocling/cli.py vllm-bench                       the target's throughput in vLLM, plain and with its n-gram drafter
@@ -17,10 +17,10 @@ from typing import Annotated
 
 import tyro
 
-from config import PROMPT, BenchConfig, PrepareConfig, TrainConfig, VllmBenchConfig
+from config import BenchConfig, PrepareConfig, TrainConfig, VllmBenchConfig
 from data import DistillData
 from module import LitDrafter
-from pages import distill_shards
+from pages import distill_shards, page_prompt
 
 from zoo.artifacts import current_build, publish_build, staged_build
 from zoo.training import make_trainer
@@ -31,13 +31,13 @@ PROJECT = "fastdocling"
 
 def prepare(cfg: PrepareConfig) -> None:
     # vLLM pins an older torch than the project, so generation runs in its own uv env (the script's inline dependencies).
-    worker = Path(__file__).with_name("generate.py")
+    worker = Path(__file__).with_name("generate.py" if cfg.backend == "vllm" else "generate_hf.py")
     if cfg.n_pages < 1:
         raise ValueError("n_pages must be positive")
     with staged_build(cfg.out) as stage:
-        args = json.dumps(asdict(cfg) | {"out": stage, "prompt": PROMPT}, default=str)
+        args = json.dumps(asdict(cfg) | {"out": stage, "prompt": page_prompt(cfg.target, cfg.prompt)}, default=str)
         subprocess.run(["uv", "run", str(worker), args], check=True)
-        distill_shards(str(stage), target=cfg.target)
+        distill_shards(str(stage), target=cfg.target, prompt=cfg.prompt)
         publish_build(cfg.out, stage)
     print(f"Wrote {cfg.out}")
 

@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from config import Config
 
 from zoo import data
-from zoo.training import compile_, make_scheduler
+from zoo.training import channels_last_, compile_, make_scheduler
 
 
 def conv_block(c_in: int, c_out: int, k: int) -> nn.Sequential:
@@ -53,7 +53,11 @@ class LitDigitNet(L.LightningModule):
         self.net = build_model(self.cfg)
 
     def setup(self, stage: str) -> None:
-        if self.cfg.compile and stage == "fit":
+        if stage != "fit":
+            return
+        if self.cfg.channels_last:
+            channels_last_(self.net, self.device)
+        if self.cfg.compile:
             compile_(self.net)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

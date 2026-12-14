@@ -26,10 +26,12 @@ class AEConfig(RunConfig):
     kernel_size: int = 5  # of every spatial conv
     latent_channels: int = 4  # the latent is latent_channels x 4 x 4
     mask_prob: float = 0.5  # chance per sample of zeroing the latent's detail half, so the other half carries the content
+    channels_last: bool = True  # NHWC layout for the convolutions (CUDA only; no effect on MPS or CPU)
     batch_size: int = 64
     lr: float = 2e-3  # peak of the schedule
     weight_decay: float = 1e-4  # AdamW
     deterministic: bool = True
+    benchmark: bool = True  # cuDNN autotuner (the shapes are fixed); takes effect with --no-deterministic, which is on by default
     lr_schedule: LRSchedule = "onecycle"  # "constant" = no decay
     log_every: int = 20  # steps between logged train metrics
 
@@ -43,6 +45,7 @@ class FlowConfig(RunConfig):
     depth: int = 6
     emb_dim: int = 128
     dropout: float = 0.0
+    channels_last: bool = True  # NHWC layout for the convolutions (CUDA only; no effect on MPS or CPU)
     batch_size: int = 256
     lr: float = 1e-3  # peak of the schedule
     weight_decay: float = 0.0  # AdamW
@@ -52,6 +55,7 @@ class FlowConfig(RunConfig):
     epochs: int = 20
     ema: float = 0.999  # decay of the weight average; validation, samples and the sampler use it
     deterministic: bool = True
+    benchmark: bool = True  # cuDNN autotuner (the shapes are fixed); takes effect with --no-deterministic, which is on by default
     lr_schedule: LRSchedule = "onecycle"  # "constant" = no decay
     log_every: int = 100  # steps between logged train metrics
 

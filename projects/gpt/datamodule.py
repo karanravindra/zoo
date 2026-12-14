@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import lightning as L
 import numpy as np
+import torch
 from config import Config
 from data import MixWindows, PermSampler, Windows, corpus_root, load_meta, val_window_ids
 from torch.utils.data import DataLoader, Subset
@@ -33,8 +34,8 @@ class GPTData(L.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader:
         n = self.cfg.num_workers
-        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=True)
+        return DataLoader(self.train_ds, batch_size=self.cfg.batch_size, sampler=PermSampler(len(self.train_ds), self.cfg.seed, self.seen), drop_last=True, num_workers=n, persistent_workers=n > 0, pin_memory=torch.cuda.is_available())
 
     def val_dataloader(self) -> list[DataLoader]:
         n = min(2, self.cfg.num_workers)
-        return [DataLoader(ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=True) for ds in self.val_ds]
+        return [DataLoader(ds, batch_size=self.cfg.batch_size, shuffle=False, num_workers=n, persistent_workers=n > 0, pin_memory=torch.cuda.is_available()) for ds in self.val_ds]

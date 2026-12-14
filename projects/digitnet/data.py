@@ -32,7 +32,7 @@ class DigitData(L.LightningDataModule):
     def _loader(self, ds, shuffle: bool) -> DataLoader:
         n = self.cfg.num_workers
         return DataLoader(
-            ds, batch_size=self.cfg.batch_size, shuffle=shuffle, drop_last=shuffle, num_workers=n, persistent_workers=n > 0 and shuffle, pin_memory=True
+            ds, batch_size=self.cfg.batch_size, shuffle=shuffle, drop_last=shuffle, num_workers=n, persistent_workers=n > 0 and shuffle, pin_memory=torch.cuda.is_available()
         )
 
     def train_dataloader(self) -> DataLoader:

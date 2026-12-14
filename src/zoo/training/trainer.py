@@ -33,6 +33,18 @@ def compile_(model: torch.nn.Module, cudagraphs: bool = True) -> torch.nn.Module
     return model
 
 
+def channels_last_(model: torch.nn.Module, device: torch.device | str) -> torch.nn.Module:
+    """In place: the 4D (convolution) weights go to the NHWC memory layout, on CUDA only (where tensor cores want it).
+
+    Call it on the inner network in the LightningModule's `setup`, before `compile_`, with `self.device` (Lightning has it
+    set to the target device there, although the weights are still on the CPU). Other devices are left alone: MPS gains
+    nothing from it. Only the layout changes, not the values or the state-dict keys, so checkpoints load either way, and
+    the input need not be converted (cuDNN picks the layout from the weights)."""
+    if torch.device(device).type == "cuda":
+        model.to(memory_format=torch.channels_last)
+    return model
+
+
 def backfill_history(run, project: str, resume: str) -> None:
     """Replays the logged metrics of the run a checkpoint came from into `run`, up to the checkpoint's step.
 
@@ -76,7 +88,11 @@ def make_trainer(
     Layout: `checkpoints/` (best by `monitor` if given, plus `last.ckpt`), `config.json`, `csv/metrics.csv` and
     W&B's own `wandb/` files. The W&B project is `project`, the group is `cfg.group` (or `stage`).
     With `cfg.dev` nothing is logged or kept: no W&B, no checkpoints, outputs in a temp dir deleted on exit.
-    `cfg.ema > 0` adds the `EMA` callback. Extra keyword arguments go to `Trainer` (e.g. `val_check_interval`, `devices`, `strategy`)."""
+    `cfg.ema > 0` adds the `EMA` callback. Extra keyword arguments go to `Trainer` (e.g. `val_check_interval`, `devices`, `strategy`).
+    It also sets torch's float32 matmul precision from `cfg.matmul_precision` (process-wide), and cuDNN's autotuner from
+    `cfg.benchmark`, which `cfg.deterministic` overrides."""
+    torch.set_float32_matmul_precision(cfg.matmul_precision)
+    trainer_kwargs.setdefault("benchmark", cfg.benchmark and not cfg.deterministic)
     callbacks = list(callbacks or [])
     if cfg.ema > 0 and not any(isinstance(c, EMA) for c in callbacks):
         callbacks.append(EMA(cfg.ema))

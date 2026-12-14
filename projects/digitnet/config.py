@@ -17,6 +17,8 @@ class Config(RunConfig):
     width: int = 32  # channels of the first conv block (the second has twice as many)
     kernel_size: int = 5  # of both convs in each block
     dropout: float = 0.1  # before the linear head
+    benchmark: bool = True  # cuDNN autotuner (the shapes are fixed), off whenever --deterministic is on
+    channels_last: bool = True  # NHWC layout for the convolutions (CUDA only; no effect on MPS or CPU)
     batch_size: int = 512
     lr: float = 4e-3  # peak of the schedule
     weight_decay: float = 5e-4  # AdamW

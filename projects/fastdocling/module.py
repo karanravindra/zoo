@@ -22,6 +22,27 @@ def load_target(name: str, device, dtype=torch.bfloat16) -> torch.nn.Module:
     return model.requires_grad_(False).eval().to(device)
 
 
+class ScaledEmbedding(torch.nn.Module):
+    """The target's tied token embedding as the drafters use it. Granite scales the input embeddings by `embedding_multiplier`
+    (12 for the v2 models) and divides the logits by `logits_scaling` (4); the Llama-based 258M has neither (both 1).
+    Lookups carry the first and `weight` carries the second (`h @ weight.T` is the target's logits, and its argmax too), so a
+    drafter never needs to know. Dividing by a power of two is exact in bf16."""
+
+    def __init__(self, embedding: torch.nn.Embedding, in_scale: float = 1.0, logit_scale: float = 1.0):
+        super().__init__()
+        self.embedding, self.in_scale = embedding, in_scale
+        self.weight = embedding.weight if logit_scale == 1 else embedding.weight.detach() / logit_scale
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        out = self.embedding(ids)
+        return out if self.in_scale == 1 else out * self.in_scale
+
+
+def target_embed(target: torch.nn.Module) -> ScaledEmbedding:
+    text = target.config.text_config
+    return ScaledEmbedding(target.get_input_embeddings(), getattr(text, "embedding_multiplier", 1.0), getattr(text, "logits_scaling", 1.0))
+
+
 class LitDrafter(L.LightningModule):
     def __init__(self, cfg: dict):
         super().__init__()
@@ -31,14 +52,24 @@ class LitDrafter(L.LightningModule):
         self.hidden_size = text.hidden_size
         self.drafter = make_drafter(self.cfg, text.hidden_size, len(self.cfg.feature_layers))
         self._target: list[torch.nn.Module] = []  # lazily loaded, see the module docstring
+        self._embed: list[ScaledEmbedding] = []
 
     @property
     def target(self) -> torch.nn.Module:
         if not self._target:
             self._target.append(load_target(self.cfg.target, self.device))
+            self._embed.clear()
         if next(self._target[0].parameters()).device != self.device:
             self._target[0].to(self.device)
+            self._embed.clear()  # the scaled copy of the weight must follow the target
         return self._target[0]
+
+    @property
+    def embed(self) -> ScaledEmbedding:
+        target = self.target
+        if not self._embed:
+            self._embed.append(target_embed(target))
+        return self._embed[0]
 
     def setup(self, stage: str) -> None:
         if self.cfg.compile and stage == "fit":
@@ -47,13 +78,14 @@ class LitDrafter(L.LightningModule):
     @torch.no_grad()
     def features(self, batch: dict) -> Features:
         target = self.target
+        route = {} if batch.get("tile_fine_mask") is None else {"tile_fine_mask": batch["tile_fine_mask"]}  # v2: the batch's image route
         out = target.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
                            pixel_values=batch["pixel_values"].to(torch.bfloat16),
-                           pixel_attention_mask=batch["pixel_attention_mask"], output_hidden_states=True)
+                           pixel_attention_mask=batch["pixel_attention_mask"], output_hidden_states=True, **route)
         hs = out.hidden_states
         hidden = torch.cat([hs[i] for i in self.cfg.feature_layers], dim=-1)
         return Features(hidden=hidden, last=out.last_hidden_state, input_ids=batch["input_ids"], mask=batch["mask"],
-                        embed=target.get_input_embeddings())
+                        embed=self.embed)
 
     def _step(self, batch, prefix: str, on_step: bool):
         if batch is not None:

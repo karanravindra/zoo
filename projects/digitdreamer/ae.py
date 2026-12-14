@@ -11,7 +11,7 @@ from config import AEConfig
 
 from zoo import data
 from zoo.metrics import psnr, ssim
-from zoo.training import compile_, log_images, make_scheduler
+from zoo.training import channels_last_, compile_, log_images, make_scheduler
 
 IMAGE_SIZE = 32  # images are padded to this (see data.TO_PM1)
 LATENT_SIZE = 4  # IMAGE_SIZE / 8: three stride-2 stages
@@ -90,7 +90,11 @@ class LitAutoencoder(L.LightningModule):
         self.preview: torch.Tensor | None = None
 
     def setup(self, stage: str) -> None:
-        if self.cfg.compile and stage == "fit":
+        if stage != "fit":
+            return
+        if self.cfg.channels_last:
+            channels_last_(self.net, self.device)
+        if self.cfg.compile:
             compile_(self.net)
 
     def training_step(self, batch, batch_idx):
