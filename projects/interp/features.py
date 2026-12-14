@@ -47,7 +47,7 @@ def run(cfg: FeaturesConfig) -> None:
     clt, lm = module.clt, module.lm
     n_layers, n_feat, block = clt.n_layers, clt.n_latents, module.cfg.block_size
     layers = cfg.layers or tuple(range(n_layers))
-    root = corpus_dir(module.gpt_cfg["dataset"])
+    root = corpus_dir(module.gpt_cfg)
     ds, tok = FixedWindows(root / "validation", block, cfg.windows), gt.Tokenizer(root / "tokenizer.json")
     n_tokens, e = len(ds) * block, cfg.examples
 

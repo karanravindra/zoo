@@ -8,13 +8,14 @@ import torch
 from config import Config
 from torch.utils.data import DataLoader, Dataset, IterableDataset, get_worker_info
 
-from zoo.artifacts import current_build
 from zoo.data.text import Shards
 from zoo.paths import DATA_ROOT
 
 
-def corpus_dir(dataset: str):
-    return current_build(DATA_ROOT / "gpt" / dataset)
+def corpus_dir(gpt_cfg: dict):
+    """The encoded corpus (train/, validation/) of the first source of the gpt run's mix, at its tokenizer and vocabulary."""
+    source = gpt_cfg["mix"].split(",")[0].split("=")[0].strip()
+    return DATA_ROOT / "gpt" / "tokens" / f"{gpt_cfg['tokenizer']}-{gpt_cfg['vocab_size']}" / source
 
 
 class RandomWindows(IterableDataset):
@@ -48,9 +49,9 @@ class FixedWindows(Dataset):
 
 
 class CorpusData(L.LightningDataModule):
-    def __init__(self, cfg: Config, dataset: str):
+    def __init__(self, cfg: Config, gpt_cfg: dict):
         super().__init__()
-        self.cfg, self.root = cfg, corpus_dir(dataset)
+        self.cfg, self.root = cfg, corpus_dir(gpt_cfg)
 
     def train_dataloader(self) -> DataLoader:
         n = self.cfg.num_workers

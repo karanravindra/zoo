@@ -38,11 +38,11 @@ class CheckConfig:
 def check(cfg: CheckConfig) -> None:
     gpt, g = load_gpt(cfg.ckpt, cfg.use_ema)
     block = min(g["block_size"], 256)
-    val = FixedWindows(corpus_dir(g["dataset"]) / "validation", block, cfg.windows)
+    val = FixedWindows(corpus_dir(g) / "validation", block, cfg.windows)
     w = torch.stack([val[i] for i in range(len(val))])
     with torch.no_grad():
         ce = torch.nn.functional.cross_entropy(gpt.logits(gpt(w[:, :-1])).flatten(0, 1), w[:, 1:].flatten())
-    print(f"GPT: dim {g['dim']}, {g['n_layers']} layers, vocab {g['vocab_size']}, dataset {g['dataset']}: val loss {ce:.4f} ({cfg.windows} windows)")
+    print(f"GPT: dim {g['dim']}, {g['n_layers']} layers, vocab {g['vocab_size']}, corpus {g['mix']}: val loss {ce:.4f} ({cfg.windows} windows)")
     n_dec = gpt.n_layers * (gpt.n_layers + 1) // 2
     for f in (cfg.n_latents, 4096, 8192):
         print(f"  CLT with {f} features/layer: {(n_dec + gpt.n_layers) * f * gpt.dim / 1e6:.1f}M parameters ({n_dec} decoder blocks)")
@@ -58,7 +58,7 @@ def clt(cfg: Config) -> None:
     module = LitCLT(asdict(cfg))
     print(f"CLT: {sum(p.numel() for p in module.clt.parameters()) / 1e6:.1f}M parameters over {module.lm.n_layers} layers")
     trainer = make_trainer(cfg, PROJECT, monitor="val/fvu", mode="min", val_check_interval=cfg.val_every, check_val_every_n_epoch=None)
-    trainer.fit(module, CorpusData(cfg, module.gpt_cfg["dataset"]))
+    trainer.fit(module, CorpusData(cfg, module.gpt_cfg))
 
 
 Command = Annotated[CheckConfig, tyro.conf.subcommand("check")] | Annotated[Config, tyro.conf.subcommand("clt")] | Annotated[FeaturesConfig, tyro.conf.subcommand("features")]

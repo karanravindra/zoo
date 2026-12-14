@@ -10,8 +10,8 @@ outputs of layers l..L-1. A concept that persists across layers is one feature, 
 | --- | --- |
 | W&B project | `interp`, group `clt` |
 | Local run files | `<RUNS_ROOT>/interp/<run id>/` |
-| Model | a dense, full-attention `projects/gpt` checkpoint (no MoE, `doc_mask`, `global_layers`); `gptnet.py` is a frozen copy that loads it (checked equal to `gpt/model.py`) |
-| Data | the model's own corpus shards (`<DATA_ROOT>/gpt/<dataset>/current/`), random windows, activations computed on the fly |
+| Model | a dense, full-attention `projects/gpt` checkpoint (no MoE, `global_layers`; `doc_mask` is supported); `gptnet.py` is a frozen copy that loads it (checked equal to `gpt/model.py`) |
+| Data | the model's own corpus shards (`<DATA_ROOT>/gpt/tokens/<tokenizer>-<vocab>/<first source of its mix>/`), random windows, activations computed on the fly |
 
 ```
 uv run projects/interp/cli.py check --ckpt runs/gpt/<run id>/checkpoints/last.ckpt   # no training: GPT loss + one CLT step on CPU
