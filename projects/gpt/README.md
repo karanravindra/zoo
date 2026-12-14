@@ -113,6 +113,11 @@ Notes:
   sets `--batch-size` from a token count instead (`N // block_size`, at most the step), so a sweep over `--block-size` or `--global-batch` keeps one micro-batch size in tokens and, with `N` the step, no accumulation. CUDA graphs
   cannot accumulate gradients (the next replay overwrites the previous micro-batch's gradient tensors), so a run that accumulates compiles without them (`compile_(..., cudagraphs=False)`, automatic here): the same
   numbers, a little slower. Windows are consecutive, shuffled each epoch; a run is usually under one epoch, so `--max-steps` ends it (`--epochs` is -1).
+- **FP8.** `--fp8 tensorwise` swaps the Linears of the transformer blocks for torchao's `Float8Linear` (dynamic per-tensor scaling, float8 matmuls forward and backward, the weights kept in their own precision; CUDA only, `uv run --group gpt`).
+  The embedding, the output projection, the routers and the attention scores stay bf16, and the checkpoint keys do not change, so a plain network loads it. On the RTX 5070 Ti (16,384 tokens per matmul, compiled, forward and backward of one block's seven Linears)
+  float8 against bf16 is 1.11x at width 512, 1.34x at 640, 1.53x at 768, 2.4x at 2048 and 2.7x at 4096; the `rowwise` recipe is slower than bf16 at 512 to 768 (0.4x to 0.6x), so only `tensorwise` is offered.
+  It pays from about width 640. At 6 layers (width 384), 24,750 steps, LR x0.5 of the width rule, float8 ended 0.008 to 0.010 above bf16 in validation loss on the same seed and 0.003 to 0.004 above a bf16 run on another seed, while the two bf16 seeds differ by 0.004 to 0.007: no cost can be told from the noise, and one of up to about 0.01 cannot be excluded. It ran 1.11x faster there. Wider sizes are not tested.
+  A short run cannot show the effect: two identical bf16 runs (4 layers, the width rule's LR, same seed) ended 2,000 steps at validation losses 4.85 and 4.52. Compare at the full length, at an LR below the rule's, against a repeat of the bf16 run for the noise.
 - **Multi-GPU.** `--devices N` trains with DDP. It is wired up but not yet tried.
 
 ## Evaluation

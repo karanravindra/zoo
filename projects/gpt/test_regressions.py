@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import math
 import subprocess
@@ -1251,3 +1252,31 @@ class SynthTests(unittest.TestCase):
             self.assertEqual((r["n"], r["looped"]), (synth.LOOP_PROMPTS, 1.0))
             self.assertGreater(r["rep4"], 0.9)
             self.assertLess(r["distinct2"], 0.1)
+
+
+@unittest.skipUnless(torch.cuda.is_available() and importlib.util.find_spec("torchao"), "float8 needs a CUDA GPU and torchao (`uv run --group gpt`)")
+class Float8Tests(unittest.TestCase):
+    def test_to_float8_swaps_the_block_linears_and_keeps_the_checkpoint_keys(self) -> None:
+        for moe in ({}, {"moe_experts": 4, "moe_top_k": 2, "moe_shared": 1, "moe_impl": "loop"}):
+            cfg = Config(vocab_size=64, dim=64, head_dim=16, n_layers=2, block_size=16, eot_id=1, multiple_of=16, **moe)
+            net = Llama(cfg).cuda()
+            keys = sorted(net.state_dict())
+            pretrain.to_float8(net, "tensorwise")
+            kinds = {n: type(m).__name__ for n, m in net.named_modules()}
+            self.assertIn("Float8Linear", kinds.values())
+            self.assertEqual(sorted(net.state_dict()), keys)  # a plain Llama loads the checkpoint
+            self.assertTrue(all(kind == "Linear" for n, kind in kinds.items() if n.endswith("gate")))  # the routers stay
+            with torch.autocast("cuda", torch.bfloat16):
+                h = net(torch.randint(0, 64, (2, 16), device="cuda"))
+            self.assertTrue(torch.isfinite(h[0] if isinstance(h, tuple) else h).all())
+
+
+class Float8ConfigTests(unittest.TestCase):
+    def test_a_resumed_run_must_keep_the_fp8_setting_and_an_old_checkpoint_counts_as_off(self) -> None:
+        bf16 = Config(vocab_size=32, dim=16, head_dim=8, n_layers=3, block_size=16, eot_id=1)
+        f8 = Config(**(bf16.__dict__ | {"fp8": "tensorwise"}))
+        legacy = {k: v for k, v in bf16.__dict__.items() if k != "fp8"}  # a checkpoint made before the flag existed
+        self.assertEqual(cli.resume_mismatches(legacy, bf16), [])
+        self.assertEqual(cli.resume_mismatches(legacy, f8), ["--fp8: checkpoint 'off', now 'tensorwise'"])
+        self.assertEqual(cli.resume_mismatches(f8.__dict__, f8), [])
+        self.assertEqual(cli.resume_mismatches(f8.__dict__, bf16), ["--fp8: checkpoint 'tensorwise', now 'off'"])

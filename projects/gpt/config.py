@@ -96,6 +96,7 @@ class Config(RunConfig):
     cooldown: int = 0  # > 0: the run's last this-many steps decay the LR linearly from the peak to min_lr_ratio x peak (constant before that; --lr-schedule stays constant). With --resume it branches a decayed copy off a constant-LR run: set max_flops so that max_steps - cooldown is the checkpoint's step. Such a run cannot be extended
     # runtime
     loss: Literal["auto", "cce", "torch_compile", "torch"] = "auto"  # auto = Apple's cut cross-entropy on CUDA with bf16, else its torch.compile version; torch = plain F.cross_entropy
+    fp8: Literal["off", "tensorwise"] = "off"  # tensorwise: the Linears of the transformer blocks multiply in float8 (torchao, dynamic per-tensor scaling; CUDA only, `uv run --group gpt`); the embedding, the output projection and the attention scores stay bf16
     devices: int = 1  # GPUs; more than one trains with DDP (supported, not yet exercised)
 
     def __post_init__(self) -> None:

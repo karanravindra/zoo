@@ -16,6 +16,19 @@ from zoo.metrics.text import bits_per_byte
 from zoo.training import compile_, make_scheduler
 
 
+def to_float8(net: Llama, recipe: str) -> None:
+    """Swaps the Linears of the transformer blocks for torchao's `Float8Linear` in place: dynamic per-tensor scaling, float8 matmuls in the forward
+    and backward pass, the weights kept in their own precision (the parameter names do not change, so a plain `Llama` loads the checkpoint).
+    The routers, and any Linear whose sizes are not a multiple of 16, stay as they are."""
+    from torch import nn
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+
+    def eligible(mod: nn.Module, fqn: str) -> bool:
+        return isinstance(mod, nn.Linear) and mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and not fqn.endswith("gate")
+
+    convert_to_float8_training(net.blocks, config=Float8LinearConfig.from_recipe_name(recipe), module_filter_fn=eligible)
+
+
 class ValSchedule(Callback):
     """Validates after the given optimizer steps and no others. Lightning asks at the end of every batch whether to validate (the trainer is
     built with `val_check_interval` of one optimizer step) and skips it while `limit_val_batches` is 0, so this sets that after each batch."""
@@ -55,6 +68,10 @@ class LitGPT(L.LightningModule):
     def setup(self, stage: str) -> None:
         on_cuda_bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
         self.loss_impl = ("cce" if on_cuda_bf16 else "torch_compile") if self.cfg.loss == "auto" else self.cfg.loss
+        if self.cfg.fp8 != "off" and stage == "fit":
+            if self.device.type != "cuda":
+                raise SystemExit("--fp8 needs a CUDA GPU")
+            to_float8(self.net, self.cfg.fp8)  # before the compile
         if self.cfg.compile and stage == "fit":
             # CUDA graphs cannot accumulate gradients over micro-batches, nor capture experts that sync with the host: torch's grouped_mm copies its group offsets to the host on some GPUs (an RTX 5070 Ti, sm_120), the loop reads its counts
             sync_free = not self.cfg.moe_experts or self.cfg.moe_impl == "triton" or (self.cfg.moe_impl == "auto" and on_cuda_bf16)  # a dense model, or experts on the Triton GEMM
