@@ -16,6 +16,7 @@ class Config(RunConfig):
     k: int = 32  # active features per token per layer (TopK)
     k_aux: int = 256  # AuxK: dead features of a layer reconstruct that layer's residual with their top k_aux
     dead_tokens: int = 2_000_000  # a feature that has not fired for this many tokens counts as dead
+    lm_bf16: bool = True  # run the frozen GPT under bf16 autocast on CUDA (it was trained in bf16); the CLT keeps the trainer's precision
     batch_size: int = 32  # windows per step (block_size tokens each; tokens per step = batch_size * block_size)
     block_size: int = 256  # window length (at most the model's)
     lr: float = 2e-4  # peak

@@ -66,7 +66,8 @@ def run(cfg: FeaturesConfig) -> None:
             w = torch.stack([ds[i] for i in ids]).to(dev)
             ins, _ = module.activations(w[:, :-1])
             for l in layers:
-                z, _, _ = clt.encode(ins[l] / clt.in_scale[l], l)  # (B*T, F), zero except the k active features
+                vals, top = clt.encode(ins[l] / clt.in_scale[l], l)
+                z = clt.dense(vals, top, n_feat)  # (B*T, F), zero except the k active features
                 count[l] += (z > 0).sum(0)
                 total[l] += z.sum(0)
                 mv, mp = z.view(len(ids), block, n_feat).max(1)  # per window: the feature's strongest token
