@@ -1280,3 +1280,32 @@ class Float8ConfigTests(unittest.TestCase):
         self.assertEqual(cli.resume_mismatches(legacy, f8), ["--fp8: checkpoint 'off', now 'tensorwise'"])
         self.assertEqual(cli.resume_mismatches(f8.__dict__, f8), [])
         self.assertEqual(cli.resume_mismatches(f8.__dict__, bf16), ["--fp8: checkpoint 'tensorwise', now 'off'"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("wandb_workspaces"), "the saved views are built with wandb-workspaces (`uv run --group gpt`)")
+class WorkspaceTests(unittest.TestCase):
+    def test_every_view_builds_offline_and_reads_only_metrics_that_exist(self) -> None:
+        from typing import get_args, get_type_hints
+
+        import workspace
+        from config import ALL_TASKS, WorkspaceConfig
+
+        choices = get_args(get_args(get_type_hints(WorkspaceConfig)["views"])[0])  # tuple[Literal[...], ...]
+        self.assertEqual(set(choices), set(workspace.VIEWS))  # `--views` offers exactly the views that exist
+        for key in workspace.VIEWS:
+            view = workspace.build("nobody", key)
+            self.assertIn('Config("block_size") == 2048', view.runset_settings.filters)  # the old 256-token study is never shown
+            panels = [p for section in view.sections for p in section.panels]
+            self.assertTrue(panels)
+            for panel in panels:
+                for metric in repr(panel).split("name='")[1:]:
+                    name = metric.split("'")[0]
+                    if name.startswith("eval/"):
+                        self.assertIn(name.split("/")[1], ALL_TASKS, name)  # a task the suite scores, so the panel is not empty
+
+    def test_a_dry_run_saves_nothing_and_needs_no_network(self) -> None:
+        import workspace
+        from config import WorkspaceConfig
+
+        with patch("builtins.print"):
+            workspace.run_workspace(WorkspaceConfig(dry_run=True, views=("evals",)))

@@ -10,6 +10,7 @@
   uv run projects/gpt/cli.py eval <run dir or checkpoint>...   score checkpoints: loss sets, grammar, zero-shot multiple choice; writes eval.json
   uv run projects/gpt/cli.py baseline --synth DIR [--model gpt2] [--limit N]  score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the text tasks, for comparison
   uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from a source's validation split, print a few items of each
+  uv run --group gpt projects/gpt/cli.py workspace [--views ...]  build (or rebuild in place) the W&B saved views: training, evals, lr, tokens, moe
 
 `<command> --help` lists a command's flags. Later stages (sft, dpo, grpo) will be one command each, taking the
 previous stage's checkpoint (`--base-ckpt`, `--sft-ckpt`). A run is a W&B run in the `gpt` project (group `pretrain`),
@@ -25,7 +26,7 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, PrepareEvalsConfig, SampleConfig, SynthConfig, TokenizerConfig
+from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, PrepareEvalsConfig, SampleConfig, SynthConfig, TokenizerConfig, WorkspaceConfig
 from data import consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
 
@@ -202,6 +203,7 @@ Command = (
     | Annotated[EvalConfig, tyro.conf.subcommand("eval")]
     | Annotated[SynthConfig, tyro.conf.subcommand("synth")]
     | Annotated[BaselineConfig, tyro.conf.subcommand("baseline")]
+    | Annotated[WorkspaceConfig, tyro.conf.subcommand("workspace")]
 )
 
 
@@ -241,6 +243,10 @@ def main(cmd: Command) -> None:
             from evals import run_eval
 
             run_eval(cmd)
+        case WorkspaceConfig():
+            from workspace import run_workspace
+
+            run_workspace(cmd)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ uv run projects/gpt/cli.py pretrain --vocab-size 16384 --mix fineweb-edu=0.7,wik
 uv run projects/gpt/cli.py sample --ckpt <checkpoint> --prompt "Once upon a time"
 uv run projects/gpt/cli.py prepare-evals                 # download the evaluation sets (once)
 uv run projects/gpt/cli.py eval runs/gpt/<run id>        # score a run: loss sets, grammar, zero-shot multiple choice (see "Evaluation")
+uv run --group gpt projects/gpt/cli.py workspace         # build the W&B saved views: training, evals, lr, tokens (see "W&B workspaces")
 ```
 
 `cli.py <command> --help` lists a command's flags. Defaults are `--compile` and `--precision bf16-mixed`;
@@ -59,6 +60,8 @@ Files:
 - `sweeps/shapes.sh`: pretrains a ladder of sizes at a fixed aspect (`--aspect 64`, width = 64 x layers; 1 to 12 layers, 1.1M to 126M parameters) on `fineweb-edu-5b` at vocabulary 16,384, each for 20 tokens per parameter, named `shapes-a64-l<layers>-t20`, with the peak LR `2e-3 x (256 / width)` (`--lr 2e-3 --lr-width-exp 1.0`). At 20 tokens per parameter, 14 layers is the last size that fits in one pass over the 5.1B tokens (16 would be capped).
 - `gmm.py`: the Triton kernels behind `--moe-impl triton` (`auto` on CUDA with bf16): a grouped GEMM and the fused routed MLP of a layer (gather, SwiGLU experts, weighted combine) with their backward passes, as custom ops. Imported only by a model with experts.
 - `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
+- `workspace.py`: the W&B saved views behind `workspace` (built with `wandb-workspaces`, in the `gpt` uv group).
+- `notes/`: write-ups of finished studies, kept short (tables and figures over prose). `scaling-study.md` is the dense scaling ladder and the MoE comparison; `figures.py` redraws its PNGs into `notes/assets/` and prints its tables from the runs on disk (CPU only: `uv run --group gpt projects/gpt/notes/figures.py`). The run names in it belong to that study.
 - `loading.py`: `load_scoring_model`, a checkpoint (its EMA weights) as a bare network on the GPU, without Lightning: the file is memory-mapped and the weights are copied straight into a network built on the device. Importing `cli`, `evals`, `loading` or `nll` loads none of Lightning, torchvision or `torch._dynamo` (a test checks it): a cold `eval` of one model starts in about a second and a half.
 - `nll.py`: the fused scoring kernels: `nll_hits` (one kernel multiplies tiles of the bf16 classifier by the hidden states and folds each tile of logits into a running softmax, so the logits are never written; `nll_hits_unfused` is the plain matmul plus a pass over its logits), `fuse_norms` (each RMSNorm as one Triton pass, the residual adds folded into the norms after them, and each dense SwiGLU's gate and up projections as one dual-GEMM kernel with `silu * up` as its epilogue, so the two intermediates are never written) and `fused_rope` (the rotary embedding, scoring only).
 - `harness.py`: EleutherAI's lm-evaluation-harness on our model, for `eval --harness official`: `ScorerLM` is `evals.Scorer` behind the harness's `LM` interface (log-likelihood requests only), and `run_official` runs the tasks both suites have and returns results shaped like ours. `lm_eval` is the `gpt` dependency group (`uv run --group gpt ...`).
@@ -185,6 +188,25 @@ full report. Quick checks using `--limit` or `--limit-tokens` have their own rep
 off a constant-LR run: set `--max-flops` so that max steps minus N is the checkpoint's step. The run it came from is untouched, and the copy cannot be extended.
 
 `pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--tokens-per-param`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` or `--tokens-per-param` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint. The mix, tokenizer and vocabulary must equal the checkpoint's (the data order is a plan over the mix's windows, `data.mix_plan`, rebuilt from them); the corpus cannot be extended in place.
+
+## W&B workspaces
+
+`uv run --group gpt projects/gpt/cli.py workspace` builds the project's saved views on W&B. `workspace.py` is their source: change it and run the command again, which rebuilds each view in place at its URL
+(the URLs are kept in `<runs>/gpt/workspaces.json`; `--new` makes fresh views, `--views evals lr` picks some, `--dry-run` prints them without touching W&B). A hand edit in the UI is overwritten by the next run.
+Every view shows only the 2,048-token-block runs, so the older 256-token study stays out of the way.
+
+- **Training**: every run's train and val loss and bits per byte against steps and against FLOPs, the learning rate, gradient norm, update ratio, weight norm and steps per second.
+- **Evals**: the full evaluation suite of the 20-tokens-per-parameter models (the constant-LR trunks are left out): nine scores against parameters, val bits per byte against FLOPs, bars per model, bits per byte by position in the window, and a parallel-coordinates overview.
+- **LR sweep**: group `lr` at 20 tokens per parameter: final loss, bits per byte and BLiMP against the peak LR, coloured by layers (the fp8 and seed repeats sit on their bf16 twin's x, so they show the noise).
+- **Token budget**: groups `tpp` and `lr` at the working LR (x0.7) and 5, 10, 20 or 40 tokens per parameter: final loss and bits per byte against the budget, and loss against FLOPs.
+- **MoE vs dense**: the annealed runs of group `moe` (the cooldown branches; the trunks are left out) against the dense 20-tokens-per-parameter runs of groups `tpp` and `lr`: final loss against active and total parameters, the cooldown curves, the sweeps (LR, experts, balance-loss weight), router balance, steps per second and the evals (a MoE run shows them once its full `cli.py eval` has run).
+
+**Keep the views up to date.** They read names and values that this project changes, so a change to any of these also edits `workspace.py` (in the same commit) and is followed by `cli.py workspace`:
+a metric name that is logged (`train/…`, `val/…`, `perf/…`, `stats/…`, `eval/…`) or an evaluation task; a sweep's group or name scheme; a new stage (sft, dpo, grpo) or sweep, which gets its own view; and the values the filters
+hard-code: the 2,048 block, the 20 tokens per parameter of the Evals and LR views, the working LR band of the Token budget view (x0.7, 0.00135 to 0.00145; the L=10 and L=12 runs at x0.65 sit outside it), the MoE view's `tokens_per_param` 0 (MoE runs are launched with `--max-steps`, so their config has no budget) and 20, its `cooldown >= 1` (the branches, not the trunks) and the group names.
+New runs of the same kind appear by themselves: a filter selects runs, so nothing is edited for them.
+
+The evaluation numbers are in each run's summary as `eval/<task>/<metric>` (a full `eval` writes them; `--quick` never does), so the panels read them as summary metrics. In a W&B query panel, `runs.summary["eval/val/bpb"]` is one number per run.
 
 ## Data pipeline
 

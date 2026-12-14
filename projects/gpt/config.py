@@ -338,6 +338,16 @@ class SynthConfig:
 
 
 @dataclass
+class WorkspaceConfig:
+    """Build the project's W&B saved views (`workspace.py`): training curves, the evaluation suite, the learning-rate sweep, the token budget and MoE against dense. Needs `uv run --group gpt`."""
+
+    entity: str = ""  # the W&B entity that holds the gpt project (default: the logged-in account)
+    views: tuple[Literal["training", "evals", "lr", "tokens", "moe"], ...] = ()  # which views to build, () = all of them
+    new: bool = False  # make new saved views even where an earlier run of this command recorded one (otherwise that view is rebuilt in place)
+    dry_run: bool = False  # build the views and print their run filters and panels, save nothing (no network)
+
+
+@dataclass
 class BaselineConfig:
     """Score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the evaluation suite's text tasks, for comparison with our checkpoints (`baseline.py`). Skips `val`, `synth_copy` and `synth_loop`, whose data are in our tokenizer or corpus."""
 
