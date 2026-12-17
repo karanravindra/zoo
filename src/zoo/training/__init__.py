@@ -8,6 +8,7 @@ import importlib
 _EXPORTS = {
     "EMA": "callbacks", "ParamStatsMonitor": "callbacks", "ThroughputMonitor": "callbacks",
     "RunConfig": "config",
+    "BatchedMuon": "optim", "JointOptimizer": "optim", "muon_class": "optim",
     "load_module": "media", "log_images": "media",
     "make_scheduler": "schedule",
     "channels_last_": "trainer", "compile_": "trainer", "make_trainer": "trainer",

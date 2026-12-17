@@ -109,19 +109,19 @@ GROUP_ALIGN = 16  # rows; grouped GEMM wants every expert's group of tokens alig
 class Experts(nn.Module):
     """The routed experts of one layer: SwiGLU MLPs of hidden size `moe_hidden`, their weights stacked in (experts, out, in) tensors.
 
-    Three ways to apply them, with the same result. On CUDA with bf16 the Triton kernels of `gmm.py` run the whole routed MLP of the layer (`routed_triton`: the gather of each token's rows, the experts and the weighted
+    Three ways to apply them, with the same result. On CUDA with bf16 the Triton kernels of `zoo.gmm` (`src/zoo/gmm.py`) run the whole routed MLP of the layer (`routed_triton`: the gather of each token's rows, the experts and the weighted
     combine, fused; the offsets stay on the device, so no shape depends on the routing, nothing syncs with the host and it compiles, into a CUDA graph too). Otherwise `forward` takes the tokens already sorted by
     expert (one row per token and expert it uses) and the number of rows of each expert, and applies the experts with torch's `grouped_mm` (the groups padded to `GROUP_ALIGN` rows in a buffer of static size; on an RTX 5070 Ti
     (sm_120) it is a loop of one GEMM per expert and copies the group offsets to the host, so no CUDA graph) or with a loop of one matmul per expert."""
 
     loop_disabled = False
-    routed = None  # `gmm.routed_mlp`, imported by the first model that can use it, so that a dense model never loads Triton for it
+    routed = None  # `zoo.gmm.routed_mlp`, imported by the first model that can use it, so that a dense model never loads Triton for it
 
     def __init__(self, cfg: Config):
         super().__init__()
         if cfg.moe_impl in ("auto", "triton") and Experts.routed is None:
             try:
-                from gmm import routed_mlp
+                from zoo.gmm import routed_mlp
 
                 Experts.routed = staticmethod(routed_mlp)
             except ImportError:

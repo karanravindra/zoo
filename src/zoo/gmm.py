@@ -160,19 +160,23 @@ def _gate_up_kernel(x, order, w1, w3, g, u, h, offs, N, K, sxm, TOPK: tl.constex
 
 
 @triton.jit
-def _gmm_dw_kernel(dy, x, dw, offs, N, K, sdym, sxm, order, weight, TOPK: tl.constexpr, GATHER: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, E_LAST: tl.constexpr):
-    """dw[e] = dy[rows of e].T @ x[rows of e], (N, K). An expert with no rows gets zeros. One program per (expert, N tile, K tile), looping over the expert's rows. E_LAST: the expert is the slowest grid axis,
+def _gmm_dw_kernel(dy, x, dw, offs, N, K, sdym, sxm, order, weight, TOPK: tl.constexpr, GATHER: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, E_LAST: tl.constexpr, SPLIT: tl.constexpr):
+    """dw[e] = dy[rows of e].T @ x[rows of e], (N, K). An expert with no rows gets zeros. One program per (expert, split, N tile, K tile), looping over its share of the expert's rows (SPLIT = 1: all of them; more: the shares are partial sums in float32, (E * SPLIT, N, K), that the caller adds up). E_LAST: the expert is the slowest grid axis,
     so the tiles of one expert run together and read its rows from L2 once. GATHER: the gradient rows are not `dy`'s own but weight[s] * dy[s // TOPK] for the slot s = order[r] of each row r (the combine's backward, never written out)."""
     if E_LAST:
-        e = tl.program_id(2)
+        es = tl.program_id(2)
         pid_n = tl.program_id(0)
         pid_k = tl.program_id(1)
     else:
-        e = tl.program_id(0)
+        es = tl.program_id(0)
         pid_n = tl.program_id(1)
         pid_k = tl.program_id(2)
-    start = tl.load(offs + e - 1, mask=e > 0, other=0)
-    end = tl.load(offs + e)
+    e = es // SPLIT
+    first = tl.load(offs + e - 1, mask=e > 0, other=0)
+    last = tl.load(offs + e)
+    per = ((last - first + BLOCK_M - 1) // BLOCK_M + SPLIT - 1) // SPLIT * BLOCK_M  # this program's share of the expert's rows: whole row blocks, SPLIT shares per expert
+    start = first + (es % SPLIT) * per
+    end = tl.minimum(last, start + per)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     ks = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < N
@@ -189,22 +193,26 @@ def _gmm_dw_kernel(dy, x, dw, offs, N, K, sdym, sxm, order, weight, TOPK: tl.con
             g = tl.load(dy + rows[:, None].to(tl.int64) * sdym + cols[None, :], mask=rmask[:, None] & cmask[None, :], other=0.0)  # (rows, N tile)
         a = tl.load(x + rows[:, None].to(tl.int64) * sxm + ks[None, :], mask=rmask[:, None] & kmask[None, :], other=0.0)  # (rows, K tile)
         acc = tl.dot(tl.trans(g), a, acc)
-    tl.store(dw + e.to(tl.int64) * N * K + cols[:, None] * K + ks[None, :], acc.to(dw.dtype.element_ty), mask=cmask[:, None] & kmask[None, :])
+    tl.store(dw + es.to(tl.int64) * N * K + cols[:, None] * K + ks[None, :], acc.to(dw.dtype.element_ty), mask=cmask[:, None] & kmask[None, :])
 
 
 @triton.jit
-def _dw_gate_up_kernel(dg, du, x, order, dw1, dw3, offs, N, K, TOPK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, E_LAST: tl.constexpr):
+def _dw_gate_up_kernel(dg, du, x, order, dw1, dw3, offs, N, K, TOPK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, E_LAST: tl.constexpr, SPLIT: tl.constexpr):
     """dw1[e] = dg[rows of e].T @ A and dw3[e] = du[rows of e].T @ A for the rows A = x[order // TOPK] (gathered as they are loaded), (N, K) each. dg and du are (rows, N), x is (tokens, K). E_LAST as in `_gmm_dw_kernel`."""
     if E_LAST:
-        e = tl.program_id(2)
+        es = tl.program_id(2)
         pid_n = tl.program_id(0)
         pid_k = tl.program_id(1)
     else:
-        e = tl.program_id(0)
+        es = tl.program_id(0)
         pid_n = tl.program_id(1)
         pid_k = tl.program_id(2)
-    start = tl.load(offs + e - 1, mask=e > 0, other=0)
-    end = tl.load(offs + e)
+    e = es // SPLIT
+    first = tl.load(offs + e - 1, mask=e > 0, other=0)
+    last = tl.load(offs + e)
+    per = ((last - first + BLOCK_M - 1) // BLOCK_M + SPLIT - 1) // SPLIT * BLOCK_M  # this program's share of the expert's rows: whole row blocks, SPLIT shares per expert
+    start = first + (es % SPLIT) * per
+    end = tl.minimum(last, start + per)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     ks = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < N
@@ -220,7 +228,7 @@ def _dw_gate_up_kernel(dg, du, x, order, dw1, dw3, offs, N, K, TOPK: tl.constexp
         rcmask = rmask[:, None] & cmask[None, :]
         acc1 = tl.dot(tl.trans(tl.load(dg + roff, mask=rcmask, other=0.0)), a, acc1)
         acc3 = tl.dot(tl.trans(tl.load(du + roff, mask=rcmask, other=0.0)), a, acc3)
-    off = e.to(tl.int64) * N * K + cols[:, None] * K + ks[None, :]
+    off = es.to(tl.int64) * N * K + cols[:, None] * K + ks[None, :]
     omask = cmask[:, None] & kmask[None, :]
     tl.store(dw1 + off, acc1.to(dw1.dtype.element_ty), mask=omask)
     tl.store(dw3 + off, acc3.to(dw3.dtype.element_ty), mask=omask)
@@ -244,6 +252,26 @@ def _combine_kernel(src, back, weight, y, D, TOPK: tl.constexpr, HAS_WEIGHT: tl.
 # (rows, columns, reduction, warps, stages) of each kernel's tile, from a sweep on an RTX 5070 Ti with routing skewed like a trained model's (the busiest expert at about twice the mean load).
 # The row-tile kernels add a sixth entry, the launch order: True puts the column tiles of a row tile next to each other (grid axis 0), so they run together and read its rows from L2 once (the rows are larger than L2: 75 MB at the L6 shape); False puts the row tiles of an expert together, which shares its weights instead
 TILES = {"gmm": (64, 128, 32, 4, 3, True), "dual": (64, 64, 32, 4, 3, True), "silu": (64, 64, 64, 4, 3, True), "gate_up": (64, 64, 32, 4, 3, False), "dw": (32, 64, 128, 4, 3, True), "dw_down": (32, 64, 128, 4, 3, True), "dw_gate_up": (32, 32, 128, 4, 3, True)}
+# With a few experts (the tokenizer's 2) each expert's weights are small, and what the tiles of a row block share is the activations: launching the column tiles of a row block together (`n_first`) is 1.56x faster
+# for `gate_up`, and the weight-gradient kernels like other tiles; swept at 49152 tokens, 384 -> 512 -> 384 (the other kernels' tiles were already as good). An entry missing here is the one of `TILES`.
+FEW_EXPERTS = 4
+TILES_FEW = {"gate_up": (64, 64, 32, 4, 3, True), "dw_down": (32, 128, 128, 4, 5, True), "dw_gate_up": (32, 32, 64, 2, 3, True)}
+
+
+def _tiles(kind: str, experts: int) -> tuple:
+    return TILES_FEW[kind] if experts <= FEW_EXPERTS and kind in TILES_FEW else TILES[kind]
+
+
+_SMS: dict = {}
+
+
+def _splits(m: int, e: int, programs: int, block_m: int, device: torch.device) -> int:
+    """How many shares to cut each expert's rows into for a weight-gradient kernel. It has one program per (expert, N tile, K tile) looping over all the expert's rows, which is plenty of programs with many experts but
+    a fraction of a wave on the GPU with a few (2 experts, 512 x 384: 48 to 96 programs on 70 SMs): the rows are split until there are about 4 programs per SM, at most 16 ways and no share under 8 row blocks of the
+    average expert. Static shapes only, so nothing syncs with the host. 1 = the unsplit kernel."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    sms = _SMS.setdefault(index, torch.cuda.get_device_properties(index).multi_processor_count)
+    return max(1, min(-(-4 * sms // programs), 16, m // (e * block_m * 8)))
 
 
 def _row_tile(m: int, e: int, rows: int) -> int:
@@ -254,7 +282,7 @@ def _row_tile(m: int, e: int, rows: int) -> int:
 def _launch(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, offs: torch.Tensor, n: int, k: int, swk: int, swn: int, x2: torch.Tensor | None = None, w2: torch.Tensor | None = None) -> None:
     """The row-tile kernel for `y = x @ W` with W[e][k, n] at strides (swk, swn) in `w` (E, ., .); n outputs, k reduced. `x2`/`w2` add a second product."""
     e, m = len(offs), len(x)
-    rows, cols, red, warps, stages, n_first = TILES["dual" if x2 is not None else "gmm"]
+    rows, cols, red, warps, stages, n_first = _tiles("dual" if x2 is not None else "gmm", e)
     block_m, block_n = _row_tile(m, e, rows), min(cols, max(triton.next_power_of_2(n), 16))
     m_tiles, n_tiles = triton.cdiv(m, block_m) + e, triton.cdiv(n, block_n)  # an upper bound on the row tiles: each expert wastes at most one
     grid = (n_tiles, m_tiles) if n_first else (m_tiles, n_tiles)
@@ -262,7 +290,7 @@ def _launch(x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, offs: torch.Tenso
                       E=e, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=red, DUAL=x2 is not None, N_FIRST=n_first, num_warps=warps, num_stages=stages)
 
 
-@torch.library.custom_op("gptmoe::gmm", mutates_args=())
+@torch.library.custom_op("zoomoe::gmm", mutates_args=())
 def gmm(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """x (M, K) rows sorted by expert, w (E, N, K), offs (E,) int32: the end row of each expert. Returns (M, N)."""
     x, w = x.contiguous(), w.contiguous()
@@ -276,7 +304,7 @@ def _(x, w, offs):
     return x.new_empty(len(x), w.shape[1])
 
 
-@torch.library.custom_op("gptmoe::gmm_dx", mutates_args=())
+@torch.library.custom_op("zoomoe::gmm_dx", mutates_args=())
 def gmm_dx(dy: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """The gradient of `gmm` with respect to x: dy (M, N) @ w[e], (M, K)."""
     dy, w = dy.contiguous(), w.contiguous()
@@ -290,18 +318,20 @@ def _(dy, w, offs):
     return dy.new_empty(len(dy), w.shape[2])
 
 
-@torch.library.custom_op("gptmoe::gmm_dw", mutates_args=())
+@torch.library.custom_op("zoomoe::gmm_dw", mutates_args=())
 def gmm_dw(dy: torch.Tensor, x: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """The gradient of `gmm` with respect to w: dy[rows of e].T @ x[rows of e], (E, N, K)."""
     dy, x = dy.contiguous(), x.contiguous()
     e, n, k = len(offs), dy.shape[1], x.shape[1]
-    dw = x.new_empty(e, n, k)
-    rows, cols, red, warps, stages, e_last = TILES["dw"]
+    rows, cols, red, warps, stages, e_last = _tiles("dw", e)
     block_m = rows if len(x) >= 16 * e else 16
     block_n, block_k = min(cols, max(triton.next_power_of_2(n), 16)), min(red, max(triton.next_power_of_2(k), 16))
     n_tiles, k_tiles = triton.cdiv(n, block_n), triton.cdiv(k, block_k)
-    _gmm_dw_kernel[(n_tiles, k_tiles, e) if e_last else (e, n_tiles, k_tiles)](dy, x, dw, offs, n, k, dy.stride(0), x.stride(0), offs, offs, TOPK=1, GATHER=False, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last, num_warps=warps, num_stages=stages)
-    return dw
+    split = _splits(len(x), e, n_tiles * k_tiles * e, block_m, x.device)
+    dw = x.new_empty(e, n, k) if split == 1 else torch.empty(e * split, n, k, dtype=torch.float32, device=x.device)
+    es = e * split
+    _gmm_dw_kernel[(n_tiles, k_tiles, es) if e_last else (es, n_tiles, k_tiles)](dy, x, dw, offs, n, k, dy.stride(0), x.stride(0), offs, offs, TOPK=1, GATHER=False, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last, SPLIT=split, num_warps=warps, num_stages=stages)
+    return dw if split == 1 else dw.view(e, split, n, k).sum(1).to(x.dtype)
 
 
 @gmm_dw.register_fake
@@ -333,14 +363,14 @@ def grouped_gemm(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.
 # The pieces of the fused routed MLP, each an opaque op (no autograd of its own: `routed_mlp`'s backward calls them).
 
 
-@torch.library.custom_op("gptmoe::gate_up", mutates_args=())
+@torch.library.custom_op("zoomoe::gate_up", mutates_args=())
 def gate_up(x: torch.Tensor, order: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor, offs: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """x (T, K) tokens, order (M,) int64 slot of each sorted row, w1 and w3 (E, N, K): g, u and h = silu(g) * u of the rows x[order // top_k], each (M, N)."""
     x, w1, w3 = x.contiguous(), w1.contiguous(), w3.contiguous()
     m, n, k = len(order), w1.shape[1], w1.shape[2]
     g, u, h = (x.new_empty(m, n) for _ in range(3))
     e = len(offs)
-    rows, cols, red, warps, stages, n_first = TILES["gate_up"]
+    rows, cols, red, warps, stages, n_first = _tiles("gate_up", e)
     block_m, block_n = _row_tile(m, e, rows), min(cols, max(triton.next_power_of_2(n), 16))
     m_tiles, n_tiles = triton.cdiv(m, block_m) + e, triton.cdiv(n, block_n)
     _gate_up_kernel[(n_tiles, m_tiles) if n_first else (m_tiles, n_tiles)](x, order, w1, w3, g, u, h, offs, n, k, x.stride(0), TOPK=top_k, E=e, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=red, N_FIRST=n_first, num_warps=warps, num_stages=stages)
@@ -352,7 +382,7 @@ def _(x, order, w1, w3, offs, top_k):
     return tuple(x.new_empty(len(order), w1.shape[1]) for _ in range(3))
 
 
-@torch.library.custom_op("gptmoe::combine", mutates_args=())
+@torch.library.custom_op("zoomoe::combine", mutates_args=())
 def combine(src: torch.Tensor, back: torch.Tensor, weight: Optional[torch.Tensor], top_k: int, dtype: torch.dtype) -> torch.Tensor:
     """src (M, D) rows in sorted order, back (M,) the sorted row of each slot (slot t * top_k + j is token t's j-th), weight (M,) float32 or None: (M / top_k, D) in `dtype`, the weighted sum of each token's rows."""
     src = src.contiguous()
@@ -368,12 +398,12 @@ def _(src, back, weight, top_k, dtype):
     return src.new_empty(src.shape[0] // top_k, src.shape[1], dtype=dtype)
 
 
-@torch.library.custom_op("gptmoe::down_bwd", mutates_args=())
+@torch.library.custom_op("zoomoe::down_bwd", mutates_args=())
 def down_bwd(dy: torch.Tensor, w2: torch.Tensor, g: torch.Tensor, u: torch.Tensor, h: torch.Tensor, order: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The backward of the combine, the down projection (w2 is (E, D, N)) and the SwiGLU, given dy (T, D) and the saved g, u and h (M, N): dg and du (M, N) and the routing weights' gradient (M,) float32, in slot order."""
     dy, w2 = dy.contiguous(), w2.contiguous()
     e, m, n, k = len(offs), len(g), g.shape[1], dy.shape[1]
-    rows, cols, red, warps, stages, n_first = TILES["silu"]
+    rows, cols, red, warps, stages, n_first = _tiles("silu", e)
     block_m, block_n = _row_tile(m, e, rows), min(cols, max(triton.next_power_of_2(n), 16))
     m_tiles, n_tiles = triton.cdiv(m, block_m) + e, triton.cdiv(n, block_n)
     dg, du, dwp = g.new_empty(g.shape), g.new_empty(g.shape), weight.new_empty(n_tiles, m)
@@ -387,19 +417,21 @@ def _(dy, w2, g, u, h, order, weight, offs, top_k):
     return g.new_empty(g.shape), g.new_empty(g.shape), weight.new_empty(len(g))
 
 
-@torch.library.custom_op("gptmoe::dw_down", mutates_args=())
+@torch.library.custom_op("zoomoe::dw_down", mutates_args=())
 def dw_down(dy: torch.Tensor, h: torch.Tensor, order: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, top_k: int) -> torch.Tensor:
     """The gradient of the down projection's weights, (E, D, N): dout[rows of e].T @ h[rows of e], where dout[r] = weight[s] * dy[s // top_k] for the slot s = order[r] (dy is (T, D))."""
     dy, h = dy.contiguous(), h.contiguous()
     e, n, k = len(offs), dy.shape[1], h.shape[1]
-    dw = h.new_empty(e, n, k)
-    rows, cols, red, warps, stages, e_last = TILES["dw_down"]
+    rows, cols, red, warps, stages, e_last = _tiles("dw_down", e)
     block_m = rows if len(h) >= 16 * e else 16
     block_n, block_k = min(cols, max(triton.next_power_of_2(n), 16)), min(red, max(triton.next_power_of_2(k), 16))
     n_tiles, k_tiles = triton.cdiv(n, block_n), triton.cdiv(k, block_k)
-    _gmm_dw_kernel[(n_tiles, k_tiles, e) if e_last else (e, n_tiles, k_tiles)](dy, h, dw, offs, n, k, dy.stride(0), h.stride(0), order, weight, TOPK=top_k, GATHER=True, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last,
-                                                                              num_warps=warps, num_stages=stages)
-    return dw
+    split = _splits(len(h), e, n_tiles * k_tiles * e, block_m, h.device)
+    dw = h.new_empty(e, n, k) if split == 1 else torch.empty(e * split, n, k, dtype=torch.float32, device=h.device)
+    es = e * split
+    _gmm_dw_kernel[(n_tiles, k_tiles, es) if e_last else (es, n_tiles, k_tiles)](dy, h, dw, offs, n, k, dy.stride(0), h.stride(0), order, weight, TOPK=top_k, GATHER=True, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last,
+                                                                                SPLIT=split, num_warps=warps, num_stages=stages)
+    return dw if split == 1 else dw.view(e, split, n, k).sum(1).to(h.dtype)
 
 
 @dw_down.register_fake
@@ -407,7 +439,7 @@ def _(dy, h, order, weight, offs, top_k):
     return h.new_empty(len(offs), dy.shape[1], h.shape[1])
 
 
-@torch.library.custom_op("gptmoe::dx_gate_up", mutates_args=())
+@torch.library.custom_op("zoomoe::dx_gate_up", mutates_args=())
 def dx_gate_up(dg: torch.Tensor, du: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """dg @ w1[e] + du @ w3[e] (w1 and w3 are (E, N, K), dg and du (M, N)): (M, K), the gradient of the gathered rows."""
     dg, du, w1, w3 = dg.contiguous(), du.contiguous(), w1.contiguous(), w3.contiguous()
@@ -421,17 +453,22 @@ def _(dg, du, w1, w3, offs):
     return dg.new_empty(len(dg), w1.shape[2])
 
 
-@torch.library.custom_op("gptmoe::dw_gate_up", mutates_args=())
+@torch.library.custom_op("zoomoe::dw_gate_up", mutates_args=())
 def dw_gate_up(dg: torch.Tensor, du: torch.Tensor, x: torch.Tensor, order: torch.Tensor, offs: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """dw1 and dw3, each (E, N, K): dg[rows of e].T @ x[order // top_k] and du[rows of e].T @ x[order // top_k]."""
     dg, du, x = dg.contiguous(), du.contiguous(), x.contiguous()
     e, n, k = len(offs), dg.shape[1], x.shape[1]
-    dw1, dw3 = x.new_empty(e, n, k), x.new_empty(e, n, k)
-    rows, cols, red, warps, stages, e_last = TILES["dw_gate_up"]
+    rows, cols, red, warps, stages, e_last = _tiles("dw_gate_up", e)
     block_m = rows if len(dg) >= 16 * e else 16
     block_n, block_k = min(cols, max(triton.next_power_of_2(n), 16)), min(red, max(triton.next_power_of_2(k), 16))
     n_tiles, k_tiles = triton.cdiv(n, block_n), triton.cdiv(k, block_k)
-    _dw_gate_up_kernel[(n_tiles, k_tiles, e) if e_last else (e, n_tiles, k_tiles)](dg, du, x, order, dw1, dw3, offs, n, k, TOPK=top_k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last, num_warps=warps, num_stages=stages)
+    split = _splits(len(dg), e, n_tiles * k_tiles * e, block_m, x.device)
+    shape, dtype = ((e, n, k), x.dtype) if split == 1 else ((e * split, n, k), torch.float32)
+    dw1, dw3 = torch.empty(shape, dtype=dtype, device=x.device), torch.empty(shape, dtype=dtype, device=x.device)
+    es = e * split
+    _dw_gate_up_kernel[(n_tiles, k_tiles, es) if e_last else (es, n_tiles, k_tiles)](dg, du, x, order, dw1, dw3, offs, n, k, TOPK=top_k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, E_LAST=e_last, SPLIT=split, num_warps=warps, num_stages=stages)
+    if split > 1:
+        dw1, dw3 = (w.view(e, split, n, k).sum(1).to(x.dtype) for w in (dw1, dw3))
     return dw1, dw3
 
 

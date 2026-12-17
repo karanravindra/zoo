@@ -60,7 +60,7 @@ class Config(RunConfig):
     moe_expert_mult: float = 0.25  # an expert's hidden size as a fraction of the dense MLP's (the paper's 1/m)
     moe_first_dense: int = 1  # leading layers that keep a dense MLP (the paper's load balance converges slowest there)
     moe_aux: float = 0.001  # expert balance-loss weight, added to the training loss only; 0 = none, the router may collapse
-    moe_impl: Literal["auto", "triton", "grouped", "loop"] = "auto"  # triton = the Triton grouped GEMM of gmm.py (CUDA, bf16 or fp16; no host sync, so CUDA graphs work), grouped = torch's grouped_mm (CUDA, bf16), loop = a matmul per expert (any device, slow); auto = triton on CUDA with bf16, else loop
+    moe_impl: Literal["auto", "triton", "grouped", "loop"] = "auto"  # triton = the Triton grouped GEMM of zoo.gmm (CUDA, bf16 or fp16; no host sync, so CUDA graphs work), grouped = torch's grouped_mm (CUDA, bf16), loop = a matmul per expert (any device, slow); auto = triton on CUDA with bf16, else loop
     # optimization (steps, not epochs: a pretraining run is usually less than one pass over the corpus)
     epochs: int = -1  # no epoch limit, `max_steps` ends the run
     max_steps: int = 5000  # optimizer steps (set from max_flops or tokens_per_param when one is)

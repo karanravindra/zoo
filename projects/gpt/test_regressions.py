@@ -704,7 +704,7 @@ class ScoringKernelTests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "the grouped GEMM is Triton")
 class TritonExpertsTests(unittest.TestCase):
     def test_grouped_gemm_matches_a_per_expert_reference_in_values_and_gradients(self):
-        from gmm import grouped_gemm
+        from zoo.gmm import grouped_gemm
 
         cases = [  # (experts, n, k, rows of each expert): ragged groups, empty experts, one expert with everything, sizes that are not a tile, a token or two (decoding)
             (8, 256, 384, [5, 130, 0, 257, 33, 1, 700, 64]),
@@ -739,7 +739,7 @@ class TritonExpertsTests(unittest.TestCase):
         self.check_routed_mlp(lambda dtype: dtype)
 
     def check_routed_mlp(self, out_dtype_of):
-        from gmm import routed_mlp
+        from zoo.gmm import routed_mlp
 
         def routing(t, e, k, bias, generator):
             scores = (torch.randn(t, e, device="cuda", generator=generator) + bias).softmax(-1)

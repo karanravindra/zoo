@@ -13,7 +13,7 @@ from lightning.pytorch.loggers import WandbLogger
 from model import Llama
 
 from zoo.metrics.text import bits_per_byte
-from zoo.training import compile_, make_scheduler
+from zoo.training import JointOptimizer, compile_, make_scheduler
 
 
 def to_float8(net: Llama, recipe: str) -> None:
@@ -231,39 +231,3 @@ def cooldown_scheduler(optimizer: torch.optim.Optimizer, cfg: Config, total_step
         return floor + (1 - floor) * (1 - t)
 
     return {"scheduler": torch.optim.lr_scheduler.LambdaLR(optimizer, scale), "interval": "step"}
-
-
-class JointOptimizer(torch.optim.Optimizer):
-    """Several optimizers behind one, because Lightning's automatic optimization takes a single optimizer. The parameter
-    groups are the sub-optimizers' own dicts, so a scheduler that sets `lr` on them reaches every one."""
-
-    def __init__(self, optimizers: list[torch.optim.Optimizer]) -> None:
-        super().__init__([torch.zeros(1, requires_grad=True)], {})  # a placeholder group, replaced below
-        self.optimizers = optimizers
-        self.param_groups = [g for o in optimizers for g in o.param_groups]
-
-    @property
-    def state(self):  # the sub-optimizers keep the state (momentum buffers, Adam moments)
-        return {k: v for o in self.optimizers for k, v in o.state.items()}
-
-    @state.setter
-    def state(self, _) -> None:  # Optimizer.__init__ assigns it
-        pass
-
-    def step(self, closure=None):
-        loss = closure() if closure is not None else None
-        for o in self.optimizers:
-            o.step()
-        return loss
-
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        for o in self.optimizers:
-            o.zero_grad(set_to_none=set_to_none)
-
-    def state_dict(self) -> dict:
-        return {"optimizers": [o.state_dict() for o in self.optimizers]}
-
-    def load_state_dict(self, state_dict: dict) -> None:
-        for o, sd in zip(self.optimizers, state_dict["optimizers"]):
-            o.load_state_dict(sd)
-        self.param_groups = [g for o in self.optimizers for g in o.param_groups]  # load_state_dict replaces the dicts
