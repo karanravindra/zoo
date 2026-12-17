@@ -18,12 +18,20 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DecisionsPanel } from "@/panels/DecisionsPanel"
 import { ProjectPanel } from "@/panels/ProjectPanel"
 import { ProbesPanel } from "@/panels/ProbesPanel"
+import { SearchPanel } from "@/panels/SearchPanel"
 import { SelectionPanel } from "@/panels/SelectionPanel"
 import { TagsPanel } from "@/panels/TagsPanel"
 import { oneOf, usePersisted } from "@/hooks/usePersisted"
 import { useApp } from "@/store"
 
-const TABS = oneOf("selection", "project", "decisions", "probes", "tags")
+const TABS = oneOf(
+  "selection",
+  "search",
+  "project",
+  "decisions",
+  "probes",
+  "tags"
+)
 
 function SidePanel() {
   const { selection, tags, name, layouts } = useApp()
@@ -36,6 +44,7 @@ function SidePanel() {
         : "Selection",
       body: <SelectionPanel />,
     },
+    { value: "search", label: "Search", body: <SearchPanel key={name} /> },
     {
       value: "project",
       label: layouts.length ? `Project (${layouts.length})` : "Project",

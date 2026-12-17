@@ -20,6 +20,7 @@ uv run projects/tagger/cli.py embed --name flickr8k --source data/flickr8k --col
 uv run projects/tagger/cli.py embed --name wildchat --modality text --source allenai/WildChat-1M --column conversation --turns first --limit 10000   # chat data: each conversation's first user message
 uv run projects/tagger/cli.py embed --name faces --column image --limit 1700 --source data/face_sets/afhq data/face_sets/ffhq data/face_sets/celeba data/face_sets/fairface data/face_sets/utkface data/face_sets/lfw --model dinov2-base   # same items, DINOv2 (appearance, not concepts)
 uv run projects/tagger/cli.py embed --name faces --column image --limit 1700 --source data/face_sets/afhq data/face_sets/ffhq data/face_sets/celeba data/face_sets/fairface data/face_sets/utkface data/face_sets/lfw --model dinov3-base   # DINOv3; gated on the Hub, accept its license first
+uv run projects/tagger/cli.py embed --name afhq --source data/afhq_v2 --split all --model bioclip-2   # a second embedding of the same items: BioCLIP 2, trained on species photos (jaguar vs leopard); needs the `tagger` group (open_clip)
 uv run projects/tagger/cli.py project --name faces --n-neighbors 15                           # precompute a UMAP (optional)
 
 (cd projects/tagger/web && npm install && npm run build)                                      # once, and after changing the frontend
@@ -119,6 +120,16 @@ gives the better map is a matter of looking: it has not been measured.
 - **Selection** tab: tag or untag the selection, *Zoom in* (fit a layout on the selection alone with the settings of the
   Project tab; see below), *Find similar* (the items nearest the selection's centroid, which
   can be selected), and tick items to drop them from the selection or keep only them. Click an item for the whole text.
+- **Search** tab (image datasets): type a text query ("a person wearing sunglasses"); the best *k* items by cosine
+  similarity become the selection, shown with their scores, so tagging, *Zoom in* and the rest apply. Separate
+  phrasings of one query with `;` (up to 8): their text embeddings are averaged and re-normalised. The query goes
+  through the text tower of the embedding being viewed (`POST /api/datasets/<name>/search` with `model`, `queries`,
+  `k` up to 2000; it returns `ids`, `sims` best first, `model`, `queries`). The tower loads on the first query
+  (a few seconds on the CPU, a larger model more) and is kept; queries are encoded on the CPU in float32, so a
+  training job keeps the GPU. SigLIP / SigLIP2 get lower-cased text padded to 64 tokens, as they were trained. Search
+  works with the SigLIP, CLIP and BioCLIP 2 embeddings; DINOv2/DINOv3 (and a `-caption` blend) have no text tower, so
+  the tab is disabled for them. Quality follows the embedding model: if `siglip2-base-256` ranks poorly, embed the
+  dataset once more with a larger text-capable model (`--model siglip2-so400m`) and switch to it in the top bar.
 - **Project** tab: other views of the same data. *Filter by a column* (any column the plot can be colored by: data, tag,
   probe, decision): tick categories, or give a range for a number, and *Select* the matches. They replace the selection,
   join it, are removed from it, or are kept only if already selected (*Within*, which chains one filter after another).
@@ -207,6 +218,5 @@ tags as they were in `tags.before-merge.parquet` (the latest merge only); a plai
 
 ## Not built yet
 
-The notebook's PCA grand tour (dtour) and a linked second embedding plot; text search over
-image embeddings (SigLIP's text tower shares the space), crop embeddings for local attributes (eye color), tag
+The notebook's PCA grand tour (dtour) and a linked second embedding plot; crop embeddings for local attributes (eye color), tag
 provenance (human vs. accepted prediction or decision), clustering, export of tagged items, persisting probe predictions.

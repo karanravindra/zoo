@@ -667,3 +667,100 @@ def test_a_rename_starts_the_undo_history_over_and_accepting_predictions_can_be_
     assert client.get(ds("/tags/undo")).json()["depth"] == 2
     client.post(ds("/tags/rename"), json={"old": "alpha", "new": "a"})
     assert client.get(ds("/tags/undo")).json() == {"next": None, "depth": 0}
+
+
+# --- text search over image embeddings -----------------------------------------------------------------------------------
+
+
+class StubEncoder:
+    """Stands in for `TextQueryEncoder`: a query is the axis its first word names ("a0" -> axis 0), so no model is loaded."""
+
+    def __init__(self, dim=8):
+        self.dim, self.calls = dim, []
+
+    def encode(self, queries):
+        self.calls.append(list(queries))
+        out = np.zeros((len(queries), self.dim), dtype=np.float32)
+        for i, q in enumerate(queries):
+            out[i, int(q.split()[0][1:])] = 1.0
+        return out
+
+
+@pytest.fixture
+def search_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    out = tmp_path / "pics"
+    out.mkdir()
+    n = 200
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(n, 8)).astype(np.float32)
+    X /= np.linalg.norm(X, axis=1, keepdims=True)
+    pl.DataFrame({"id": range(n), "value": [f"{i}.jpg" for i in range(n)], "source": "pics"}).write_parquet(out / "items.parquet")
+    (out / "meta.json").write_text(json.dumps({"modality": "image", "source": ["pics"], "column": "image"}))
+    np.save(out / "emb-siglip2-base-256.npy", X)
+    np.save(out / "emb-dinov2-base.npy", X)
+    stub = StubEncoder()
+    monkeypatch.setattr(server, "_encoders", {"siglip2-base-256": stub})
+    server._datasets.clear()
+    api = TestClient(server.app)
+    api.X, api.stub = X, stub
+    return api
+
+
+def test_text_search_ranks_by_cosine_and_returns_the_top_k(search_client):
+    r = search_client.post("/api/datasets/pics/search", json={"model": "siglip2-base-256", "queries": [" a0 cat "], "k": 7})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["model"] == "siglip2-base-256" and body["queries"] == ["a0 cat"]  # stripped
+    assert body["ids"] == np.argsort(-search_client.X[:, 0], kind="stable")[:7].tolist()
+    assert body["sims"] == sorted(body["sims"], reverse=True) and len(body["sims"]) == 7
+    assert np.allclose(body["sims"], search_client.X[body["ids"], 0], atol=1e-4)
+
+
+def test_text_search_averages_phrasings_and_k_can_exceed_the_items(search_client):
+    url = "/api/datasets/pics/search"
+    r = search_client.post(url, json={"model": "siglip2-base-256", "queries": ["a0 x", "a1 y"], "k": 2000}).json()
+    q = (np.eye(8)[0] + np.eye(8)[1]) / np.sqrt(2)
+    assert len(r["ids"]) == 200 and r["ids"][:5] == np.argsort(-(search_client.X @ q), kind="stable")[:5].tolist()
+    assert search_client.stub.calls[-1] == ["a0 x", "a1 y"]
+
+
+def test_text_search_errors(search_client):
+    url = "/api/datasets/pics/search"
+    assert search_client.post(url, json={"model": "dinov2-base", "queries": ["a0"]}).status_code == 400  # no text tower
+    assert "text tower" in search_client.post(url, json={"model": "dinov2-base", "queries": ["a0"]}).json()["detail"]
+    assert search_client.post(url, json={"model": "siglip2-base-256", "queries": ["a0", "  "]}).status_code == 400
+    assert search_client.post(url, json={"model": "siglip2-base-256", "queries": []}).status_code == 422
+    assert search_client.post(url, json={"model": "siglip2-base-256", "queries": ["a0"] * 9}).status_code == 422
+    assert search_client.post(url, json={"model": "siglip2-base-256", "queries": ["a0"], "k": 2001}).status_code == 422
+    assert search_client.post("/api/datasets/nope/search", json={"queries": ["a0"]}).status_code == 404
+    assert search_client.post(url, json={"model": "missing", "queries": ["a0"]}).status_code in (400, 404)
+
+
+def test_text_search_is_for_image_datasets_and_lists_the_text_capable_embeddings(client, search_client):
+    assert client.post(ds("/search"), json={"model": "fake", "queries": ["a0"]}).status_code == 400  # the toy dataset holds texts
+    assert search_client.get("/api/datasets/pics").json()["text_models"] == ["siglip2-base-256"]
+
+
+def test_siglip_text_is_lowercased_and_padded_to_64_but_open_clip_and_clip_are_not():
+    seen = {}
+
+    class Tok:
+        def __call__(self, texts, **kw):
+            seen.update(texts=texts, **kw)
+            return {}
+
+    enc = embedders.TextQueryEncoder.__new__(embedders.TextQueryEncoder)
+    enc.tokenizer, enc.siglip = Tok(), True
+    enc.tokenize(["A Photo OF a Dog"])
+    assert seen["texts"] == ["a photo of a dog"] and seen["padding"] == "max_length" and seen["max_length"] == 64
+    enc.siglip = False
+    enc.tokenize(["A Dog"])
+    assert seen["texts"] == ["A Dog"] and seen["padding"] is True
+
+
+def test_only_models_with_a_text_tower_can_encode_queries():
+    assert all(embedders.has_text_tower(k) for k in ("siglip2-base-256", "siglip2-so400m", "clip-l", "bioclip-2"))
+    assert not any(embedders.has_text_tower(k) for k in ("dinov2-base", "dinov3-large", "siglip2-base-256-caption", "bge-small"))
+    with pytest.raises(ValueError, match="no text tower"):
+        embedders.TextQueryEncoder("dinov2-base")

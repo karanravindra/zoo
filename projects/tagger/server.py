@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import decide
+import embedders
 import probe
 import projection
 import store
@@ -230,7 +231,7 @@ def dataset(name: str) -> dict:
     ds = get_ds(name)
     return {
         "name": name, "modality": ds.meta["modality"], "n": ds.n, "sources": ds.meta.get("source", []),
-        "models": embeddings(name), "columns": column_list(ds),
+        "models": embeddings(name), "text_models": [m for m in embeddings(name) if embedders.has_text_tower(m)], "columns": column_list(ds),
         "item_columns": [c for c in ds.items.columns if c not in ("id", "value")],
     }  # fmt: skip
 
@@ -468,6 +469,58 @@ def similar(name: str, body: SimilarBody) -> dict:
     sims[rows] = -np.inf  # the selection is not its own neighbor
     nn = np.argsort(-sims)[: body.k]
     return {"ids": nn.tolist(), "sims": np.round(sims[nn], 4).tolist()}
+
+
+_encoders: dict[str, embedders.TextQueryEncoder] = {}  # image-embedding key -> its text tower, loaded on the first query
+_encoder_lock = threading.Lock()
+
+
+def text_encoder(model: str) -> embedders.TextQueryEncoder:
+    if not embedders.has_text_tower(model):
+        raise HTTPException(400, f"the embedding {model!r} has no text tower, so text search is not possible with it: pick a CLIP, SigLIP or BioCLIP embedding")
+    with _encoder_lock:  # also keeps two first queries from loading the same model twice
+        if model not in _encoders:
+            try:
+                _encoders[model] = embedders.TextQueryEncoder(model)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            except Exception as e:  # not downloaded and offline, missing open_clip, ...
+                raise HTTPException(503, f"could not load the text tower of {model!r}: {e}") from e
+        return _encoders[model]
+
+
+class SearchBody(BaseModel):
+    model: str = ""
+    queries: list[str] = Field(min_length=1, max_length=8)  # phrasings of one query: their embeddings are averaged
+    k: int = Field(48, ge=1, le=2000)
+
+
+@api.post("/datasets/{name}/search")
+def search(name: str, body: SearchBody) -> dict:
+    """The items nearest a text query by cosine similarity, best first: the query's phrasings go through the text tower of
+    the embedding being viewed (CLIP-style models share one space for text and images), are averaged and re-normalised."""
+    ds = get_ds(name)
+    model = pick_model(ds, body.model)
+    if ds.meta["modality"] != "image":
+        raise HTTPException(400, "text search ranks images: this dataset's items are text")
+    queries = [q.strip() for q in body.queries]
+    if not all(queries):
+        raise HTTPException(400, "a query is empty")
+    X = ds.X(model)
+    enc = text_encoder(model)
+    with _encoder_lock:  # one query at a time: the encoder is not thread-safe and runs on the CPU
+        vec = enc.encode(queries)
+    if vec.shape[1] != X.shape[1]:
+        raise HTTPException(409, f"the text tower gives {vec.shape[1]} dimensions, the embedding has {X.shape[1]}")
+    q = vec.mean(axis=0)
+    norm = np.linalg.norm(q)
+    if not np.isfinite(norm) or norm < 1e-8:
+        raise HTTPException(400, "the queries cancel out: use phrasings of the same thing")
+    sims = X @ (q / norm).astype(X.dtype)
+    k = min(body.k, len(sims))
+    top = np.argpartition(-sims, k - 1)[:k] if k < len(sims) else np.arange(len(sims))
+    top = top[np.argsort(-sims[top], kind="stable")]
+    return {"ids": top.tolist(), "sims": np.round(sims[top].astype(np.float64), 4).tolist(), "model": model, "queries": queries}
 
 
 class ZoomBody(BaseModel):

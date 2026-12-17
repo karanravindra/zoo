@@ -14,6 +14,7 @@ export interface DatasetInfo {
   models: string[]
 }
 export interface DatasetMeta extends DatasetInfo {
+  text_models: string[] // the embeddings whose text tower can embed a search query
   n: number
   sources: string[]
   columns: ColumnInfo[]
@@ -276,6 +277,11 @@ export const api = {
       ids,
       k,
     }),
+  search: (name: string, model: string, queries: string[], k: number) =>
+    post<{ ids: number[]; sims: number[]; model: string; queries: string[] }>(
+      `/datasets/${q(name)}/search`,
+      { model, queries, k }
+    ),
   zoom: (name: string, body: ZoomRequest) =>
     post<ZoomData>(`/datasets/${q(name)}/zoom`, body),
 

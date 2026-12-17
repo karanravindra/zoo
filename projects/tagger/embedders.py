@@ -26,6 +26,9 @@ IMAGE_MODELS = {
     "siglip2-base": "google/siglip2-base-patch16-224",
     "siglip2-so400m": "google/siglip2-so400m-patch14-384",
     "clip-l": "openai/clip-vit-large-patch14",
+    # open_clip models (`hf-hub:<id>`, needs the `tagger` group's open_clip_torch). BioCLIP 2 is trained on species photos (TreeOfLife), so
+    # it separates close species (jaguar / leopard) that SigLIP and CLIP blur.
+    "bioclip-2": "hf-hub:imageomics/bioclip-2",
     # No text tower: the image vector is the pooled CLS token (appearance and layout, rather than concepts).
     "dinov2-small": "facebook/dinov2-small",
     "dinov2-base": "facebook/dinov2-base",
@@ -56,6 +59,22 @@ def resolve(modality: str, model: str) -> tuple[str, str, str]:
         return key, IMAGE_MODELS.get(key, key), ""
     hf_id, pooling = TEXT_MODELS.get(key, (key, "mean"))
     return key, hf_id, pooling
+
+
+OPEN_CLIP_PREFIX = "hf-hub:"  # a model id with this prefix is loaded by open_clip instead of transformers
+
+
+class _Preprocessed(Dataset):
+    """Images through an open_clip preprocessing transform. Module-level so DataLoader workers can pickle it."""
+
+    def __init__(self, paths: list[str], preprocess):
+        self.paths, self.preprocess = paths, preprocess
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        return self.preprocess(Image.open(self.paths[i]).convert("RGB"))
 
 
 class _Images(Dataset):
@@ -104,6 +123,26 @@ class ImageEmbedder:
             else:  # a vision-only model (DINO): the pooled CLS token
                 out = self.model(**inputs).pooler_output
             feats.append(F.normalize(out.float(), dim=-1).cpu())
+        return torch.cat(feats).numpy()
+
+
+class OpenCLIPImageEmbedder:
+    """An open_clip image tower (BioCLIP 2): the same interface as `ImageEmbedder`."""
+
+    def __init__(self, hub_id: str):
+        import open_clip
+
+        self.device = get_device()
+        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        model, _, self.preprocess = open_clip.create_model_and_transforms(hub_id)
+        self.model = model.to(self.device, self.dtype).eval()
+
+    @torch.no_grad()
+    def embed(self, paths: list[str], batch_size: int = 64, num_workers: int = 4) -> np.ndarray:
+        dl = DataLoader(_Preprocessed(paths, self.preprocess), batch_size=batch_size, num_workers=num_workers, pin_memory=self.device.type == "cuda")
+        feats = []
+        for x in tqdm(dl, desc="embedding images"):
+            feats.append(F.normalize(self.model.encode_image(x.to(self.device, self.dtype)).float(), dim=-1).cpu())
         return torch.cat(feats).numpy()
 
 
@@ -167,6 +206,59 @@ class OllamaTextEmbedder:
         return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
 
 
+# --- text queries against an image embedding ---------------------------------------------------------------------------
+# Checked against transformers 5.24.1 (siglip2/processing_siglip2.py: padding="max_length", max_length=64; the
+# get_text_features docstring: "make sure to set padding=max_length as that's how the model was trained"; the SigLIP
+# tokenizer's do_lower_case) and open_clip 4.3.0.
+
+SIGLIP_MAX_LENGTH = 64
+
+
+def has_text_tower(key: str) -> bool:
+    """Whether an embedding's file-name key is an `IMAGE_MODELS` key whose text tower shares the image space. DINO has
+    none, and neither do the other files (a `-caption` blend, a text dataset's embedding, a slugged Hugging Face id)."""
+    return key in IMAGE_MODELS and "dino" not in IMAGE_MODELS[key].lower()
+
+
+class TextQueryEncoder:
+    """Text queries into the image space of a CLIP-style model, on the CPU in float32 (a training job may own the GPU).
+    `encode(queries)` returns the queries' unit-norm vectors, (len(queries), D) float32."""
+
+    def __init__(self, key: str):
+        if not has_text_tower(key):
+            raise ValueError(f"{key} has no text tower, so it cannot embed a text query: use a CLIP, SigLIP or BioCLIP embedding")
+        self.hf_id = IMAGE_MODELS[key]
+        self.siglip = "siglip" in self.hf_id.lower()
+        if self.hf_id.startswith(OPEN_CLIP_PREFIX):
+            import open_clip
+
+            self.model = open_clip.create_model(self.hf_id, device="cpu").eval()
+            self.tokenizer = open_clip.get_tokenizer(self.hf_id)
+        else:
+            self.model = AutoModel.from_pretrained(self.hf_id, dtype=torch.float32).eval()
+            if not hasattr(self.model, "get_text_features"):
+                raise ValueError(f"{key} has no text tower, so it cannot embed a text query")
+            self.tokenizer = AutoTokenizer.from_pretrained(self.hf_id)
+            if hasattr(self.model, "vision_model"):
+                del self.model.vision_model  # not needed here: saves memory
+
+    def tokenize(self, queries: list[str]):
+        """SigLIP / SigLIP2 were trained on lower-cased text padded to 64 tokens; CLIP pads to the longest."""
+        if self.siglip:
+            return self.tokenizer(
+                [q.lower() for q in queries], padding="max_length", truncation=True, max_length=SIGLIP_MAX_LENGTH, return_tensors="pt"
+            )
+        return self.tokenizer(queries, padding=True, truncation=True, return_tensors="pt")
+
+    @torch.no_grad()
+    def encode(self, queries: list[str]) -> np.ndarray:
+        if self.hf_id.startswith(OPEN_CLIP_PREFIX):
+            out = self.model.encode_text(self.tokenizer(queries))
+        else:
+            out = _features(self.model.get_text_features(**self.tokenize(queries)))
+        return F.normalize(out.float(), dim=-1).numpy().astype(np.float32)
+
+
 def make_embedder(modality: str, model: str):
     """(file-name key, embedder) for a modality and `--model` flag."""
     key = model or DEFAULTS[modality]
@@ -174,4 +266,6 @@ def make_embedder(modality: str, model: str):
         tag, prefix = OLLAMA_TEXT_MODELS.get(key, (key.removeprefix(OLLAMA_PREFIX), ""))
         return key, OllamaTextEmbedder(tag, prefix)
     key, hf_id, pooling = resolve(modality, model)
+    if modality == "image" and hf_id.startswith(OPEN_CLIP_PREFIX):
+        return key, OpenCLIPImageEmbedder(hf_id)
     return key, (ImageEmbedder(hf_id) if modality == "image" else TextEmbedder(hf_id, pooling))
