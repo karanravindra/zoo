@@ -14,12 +14,14 @@ Personal ML experiments. Shared library code lives in `src/zoo/`; each experimen
 - `projects/archive/` holds the old pre-Lightning projects, which use `zoo.runs`, `zoo.monitor`, hand-written loops and `metrics.csv`. Port a project out of it into `projects/<name>/` and delete the archived copy as you go. Don't add to the archive, and don't build on its patterns.
 - Code reused across projects goes in `src/zoo/`. Start a project self-contained and promote code into `zoo` when a second project needs it.
   - `zoo.paths`: `REPO_ROOT`, `DATA_ROOT`, `RUNS_ROOT`, `runs_root(project)`. `ZOO_DATA_ROOT` / `ZOO_RUNS_ROOT` override the defaults (a Lightning Studio points them at its persistent storage).
-  - `zoo.training`: `RunConfig` (the shared settings every project's `Config` extends), `make_trainer(cfg, project, monitor=, mode=, callbacks=, stage=)` (W&B + CSV loggers, checkpoints, LR/throughput/param-stat logging), `compile_(model)`, `channels_last_(model, device)` (a conv net's weights to NHWC on CUDA only; call it in `setup` before `compile_`), `log_images(trainer, key, images)` (a grid to W&B), `load_module(cls, path)` (a checkpoint back into its module, with the EMA weights applied), `make_scheduler(optimizer, cfg, total_steps)` (use it in `configure_optimizers`; the optimizer's `lr` is the peak), and the `EMA`, `ThroughputMonitor`, `ParamStatsMonitor` callbacks.
+  - `zoo.training`: `RunConfig` (the shared settings every project's `Config` extends), `make_trainer(cfg, project, monitor=, mode=, callbacks=, stage=)` (W&B + CSV loggers, checkpoints, LR/throughput/param-stat logging), `compile_(model)`, `channels_last_(model, device)` (a conv net's weights to NHWC on CUDA only; call it in `setup` before `compile_`), `log_images(trainer, key, images)` (a grid to W&B), `load_module(cls, path)` (a checkpoint back into its module, with the EMA weights applied), `make_scheduler(optimizer, cfg, total_steps)` (use it in `configure_optimizers`; the optimizer's `lr` is the peak), the `JointOptimizer` (several optimizers behind one, e.g. Muon on the matrices and AdamW on the rest), `BatchedMuon` (torch.optim.Muon's update rule and state with the matrices of one shape stacked: 13x fewer aten ops per step than torch's Python loop on the tokenizer's 60 matrices; use it in place of torch's), and the `EMA`, `ThroughputMonitor`, `ParamStatsMonitor` callbacks.
   - `zoo.train`: `update_ema`, `Throughput`, `ParamStats`. The pieces behind the callbacks above.
   - `zoo.plot`: `plot_curves(rows, series, path, x="epoch")`; importing it selects the Agg backend (`from zoo.plot import plt`).
   - `zoo.metrics`: `to_unit`, `psnr`, `ssim` (images in [-1, 1]; pass `size=7` for 16x16), bits-per-byte for text.
   - `zoo.data`: `ImageDataset`/`MNIST`/`QMNIST` (`data/image.py`), token corpora on disk as shards (`data/text.py`: `write_token_corpus` writes `shard_NNNN.npy` files, `Shards` / `TokenDataset` read them as one array; every project's prepare step writes through it).
   - `zoo.utils`: device and seeding.
+  - Importing `zoo` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless it is already set (export it, even empty, to override).
+  - `zoo.gmm`: Triton kernels for the routed experts of a mixture of experts (`routed_mlp`: gather, SwiGLU experts and weighted combine, forward and backward; CUDA with bf16 or fp16; compiles and CUDA-graphs). `projects/gpt` and `projects/dit` use it; imported only by a model with experts.
   - `zoo.runs` and `zoo.monitor` are legacy, kept only until the archive is gone. Don't use them in new code.
 - A project is a folder `projects/<name>/` with a `README.md`, otherwise self-contained:
   - `config.py`: `Config(RunConfig)` with the project's fields.
@@ -43,6 +45,7 @@ Personal ML experiments. Shared library code lives in `src/zoo/`; each experimen
 - A `DataLoader` pins memory only where CUDA exists: `pin_memory=torch.cuda.is_available()` (torch drops `pin_memory=True` on MPS with a warning).
 - `dev: bool = False` makes a throwaway run: `make_trainer` skips W&B and checkpoints and uses a temp directory deleted on exit.
 - `cfg.ema > 0` makes `make_trainer` add `zoo.training.EMA` (don't deepcopy the model for averaging). It updates once per optimizer step (not per accumulated micro-batch) and warms up: the decay is `min(cfg.ema, (1 + n) / (10 + n))` after `n` updates, so the window is about a ninth of the steps so far until it reaches the cap (a run's first k steps then do not depend on its planned length, and a very high `ema` such as 0.99999 only caps the window). Validation and test use the average, so the best checkpoint is chosen on it; checkpoints hold the live weights, and the average is saved under `callbacks["EMA"]` (`EMA.load_from_checkpoint(path).load_into(model)` applies it).
+-  Kernels are now cheap to write so experiment with kernels to see if those speeds ups help
 
 ## Storage
 
@@ -57,6 +60,7 @@ Personal ML experiments. Shared library code lives in `src/zoo/`; each experimen
 - Log metrics as `train/…`, `val/…`, `test/…`, with `lr-…`, `perf/…` and `stats/…` coming from the callbacks. Score the test set once, with the checkpoint chosen on validation (`trainer.test(..., ckpt_path="best")`).
 - Log images and other media to W&B (`wandb.Image`), not to PNG files in the run directory. Plots saved as files are PNGs; never call `plt.show()`.
 - Credentials come from the environment (`WANDB_API_KEY`, `WANDB_ENTITY`, and `WANDB_MODE=offline` when unreachable; upload later with `wandb sync <dir>`). Never write a key into the repo. `wandb login` is interactive, so the user runs it.
+- When adding a new metric or config to an existing project, we must backfill the existing data.
 
 ## Git
 
