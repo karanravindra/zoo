@@ -1,0 +1,24 @@
+# Does more conditioning make a better generator? Same model, data, steps and seed; only what the DiT is told differs.
+# class+tags needs every AFHQ image tagged in the tagger first (set `tagger` to that dataset's name). Create it once, then start agents:
+#   uv run wandb sweep --project dit projects/dit/sweeps/conditioning.yaml
+#   uv run wandb agent <entity>/dit/<sweep id>
+program: projects/dit/cli.py
+method: grid
+metric:
+  name: val/loss
+  goal: minimize
+parameters:
+  cond:
+    values: [none, class, class+tags]
+  tagger:
+    value: afhq
+  group:
+    value: conditioning
+command:
+  - uv
+  - run
+  - --group
+  - dit
+  - ${program}
+  - train
+  - ${args}

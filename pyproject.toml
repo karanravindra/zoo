@@ -35,6 +35,11 @@ dependencies = [
 ]
 
 [dependency-groups]
+dit = [
+    "accelerate>=1.16.0",
+    "diffusers>=0.43.0",
+    "torchao>=0.18.0",
+]
 gpt = [
     "lm-eval>=0.4.13",
     "torchao>=0.18.0",
