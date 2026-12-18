@@ -4,8 +4,8 @@ trained on AFHQv2 pixels with L1 + LPIPS and, optionally, a PatchGAN loss.
 Encoder: patchify the image, add a position embedding, append `num_tokens` learned latent tokens, run a ViT and keep only the
 latent tokens, each projected to `channels` numbers. `quantizer="none"` bounds them with tanh (continuous tokens, for a diffusion
 model); `"fsq"` rounds each channel to a few levels (discrete tokens, finite scalar quantization with a straight-through gradient).
-Decoder: the tokens are projected up and appended to one learned mask token per patch, a second ViT mixes them, and the mask-token
-outputs are unpatchified back to pixels.
+Decoder: the tokens are projected up and appended to one learned mask token per patch. A second ViT mixes them, then a spatial head
+upsamples the mask-token features and mixes across patch boundaries before projecting to RGB.
 
 The latent is `num_tokens` x `channels` whatever the image size; only the patch grid grows with it. Position embeddings are one
 learned `pos_grid` x `pos_grid` grid, resized (antialiased when it shrinks) to each image's patch grid, so a model trained at 256 px
@@ -337,6 +337,20 @@ def refined(img: torch.Tensor, head: nn.Sequential, impl: str, training: bool) -
     return img + head(img)
 
 
+def spatial_head(dim: int, width: int, patch_size: int) -> nn.Sequential:
+    """Turn the patch feature grid into RGB with learned 2x upsampling stages."""
+    layers: list[nn.Module] = [nn.Conv2d(dim, width, 1), nn.SiLU()]
+    scale = patch_size
+    while scale % 2 == 0:
+        # Learn distinct features at each subpixel while mixing neighboring positions at the current scale.
+        layers += [nn.Conv2d(width, 4 * width, 3, padding=1), nn.PixelShuffle(2), nn.SiLU()]
+        scale //= 2
+    if scale > 1:  # handle patch sizes that aren't powers of two
+        layers.append(nn.Upsample(scale_factor=scale, mode="nearest"))
+    layers.append(nn.Conv2d(width, IMAGE_CHANNELS, 3, padding=1))
+    return nn.Sequential(*layers)
+
+
 class Decoder(nn.Module):
     def __init__(self, c: AEConfig, channels: int):
         super().__init__()
@@ -348,7 +362,12 @@ class Decoder(nn.Module):
         self.pos = _embedding(1, c.width, c.pos_grid, c.pos_grid)
         self.blocks = nn.ModuleList(Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "decoder", j)) for j in range(c.depth))
         self.norm = make_norm(c.width, c.rmsnorm)
-        self.out = nn.Linear(c.width, IMAGE_CHANNELS * c.patch_size**2)
+        self.spatial_width = c.spatial_width
+        self.out = (
+            spatial_head(c.width, c.spatial_width, c.patch_size)
+            if c.spatial_width
+            else nn.Linear(c.width, IMAGE_CHANNELS * c.patch_size**2)
+        )
         self.refine, self.refine_impl = None, c.refine_impl
         if c.refine_width > 0:  # convolutions across the patch boundaries; the last one starts at zero, so the head starts as the identity
             w, n = c.refine_width, max(2, c.refine_layers)
@@ -368,14 +387,20 @@ class Decoder(nn.Module):
         rope = rope_table(self.head_dim, h, w, t.shape[1] - h * w, t.device) if self.rope else None
         for block in self.blocks:
             t = block(t, rope, stats)
-        t = self.out(self.norm(t[:, : h * w]))
-        img = F.pixel_shuffle(t.transpose(1, 2).reshape(len(z), -1, h, w), self.patch_size)
+        patches = self.norm(t[:, : h * w])
+        if self.spatial_width:
+            img = self.out(patches.reshape(len(z), h, w, -1).permute(0, 3, 1, 2))
+        else:
+            rgb = self.out(patches).transpose(1, 2).reshape(len(z), -1, h, w)
+            img = F.pixel_shuffle(rgb, self.patch_size)
         return img if self.refine is None else refined(img, self.refine, self.refine_impl, self.training)
 
 
 class TiTok(nn.Module):
     def __init__(self, c: AEConfig):
         super().__init__()
+        if c.patch_size < 1 or c.spatial_width < 0:
+            raise ValueError("--patch-size must be positive and --spatial-width cannot be negative")
         if c.enc_registers < 0 or c.dec_registers < 0:
             raise ValueError(f"--enc-registers and --dec-registers cannot be negative, got {c.enc_registers} and {c.dec_registers}")
         if c.rope and (c.width // c.heads) % 4:

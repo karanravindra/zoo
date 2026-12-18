@@ -71,7 +71,6 @@ def push_rfid(d, project: str, scores: dict, ckpt: str) -> None:
 
 def rfid(cfg: RFIDConfig) -> None:
     import json
-    from dataclasses import fields
 
     from rfid import FeatureStats, Inception, frechet_distance
     import torch.nn.functional as F
@@ -106,8 +105,7 @@ def rfid(cfg: RFIDConfig) -> None:
             results.append(row)
             print(f"{d.name} {row['name'] or '-':<14} {ckpt.name:<28} rFID {row['test/rfid']:7.2f}  (saved)")
             continue
-        known = {f.name for f in fields(AEConfig)}
-        run_cfg = AEConfig(**{k: v for k, v in meta["config"].items() if k in known})
+        run_cfg = AEConfig.from_dict(meta["config"])
         run_cfg.batch_size, run_cfg.num_workers, run_cfg.dev = cfg.batch_size, 4, True
         module = LitAE(asdict(run_cfg))
         state = torch.load(ckpt, map_location="cpu", weights_only=False)

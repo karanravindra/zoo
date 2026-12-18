@@ -1,4 +1,4 @@
-"""Tests of the refine head's Triton kernels (`refine.py`). Run: `uv run --group dit python -m unittest projects/dit/test_refine.py -v`
+"""Tests of the spatial decoder head and refine kernels. Run: `uv run --group dit python -m unittest projects/dit/test_refine.py -v`
 (from the repo root; the kernel tests need CUDA and are skipped without it, e.g. with `CUDA_VISIBLE_DEVICES=`)."""
 
 import sys
@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).parent))
-from ae import LitAE, TiTok, refined  # noqa: E402
+from ae import LitAE, TiTok, refined, spatial_head  # noqa: E402
 from config import AEConfig  # noqa: E402
 
 CUDA = torch.cuda.is_available()
@@ -32,6 +32,43 @@ def make_head(width: int, layers: int = 3) -> nn.Sequential:
 
 def rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)).item()
+
+
+class SpatialHeadTests(unittest.TestCase):
+    def test_neighboring_patch_features_affect_the_output(self):
+        head = spatial_head(1, 1, 4)
+        for conv in head.modules():
+            if isinstance(conv, nn.Conv2d):
+                nn.init.ones_(conv.weight)
+                nn.init.zeros_(conv.bias)
+        patches = torch.ones(1, 1, 2, 2, requires_grad=True)
+        head(patches)[0, 0, 1, 3].backward()  # pixel in the top-left patch, near the patch boundary
+        self.assertGreater(patches.grad[0, 0, 0, 1].item(), 0)
+
+    def test_spatial_head_trains_in_decoder_head_mode(self):
+        c = AEConfig(width=32, depth=1, heads=4, patch_size=6, num_tokens=4, latent_dim=4, pos_grid=4, train=["decoder-head"])
+        module = LitAE(asdict(c))
+        x = torch.randn(2, 3, 24, 30)
+        z = module.encode(x)
+        self.assertEqual(z.shape, (2, 4, 4))
+        recon = module.decode(z, x.shape[-2:])
+        self.assertEqual(recon.shape, x.shape)
+        recon.square().mean().backward()
+        self.assertTrue(all(p.grad is not None for p in module.net.decoder.out.parameters()))
+        self.assertTrue(all(not p.requires_grad for p in module.net.encoder.parameters()))
+
+    def test_saved_configs_rebuild_both_heads(self):
+        for width in (0, AEConfig.spatial_width):
+            with self.subTest(width=width):
+                c = AEConfig(width=32, depth=1, heads=4, num_tokens=4, latent_dim=4, pos_grid=4, spatial_width=width)
+                net = TiTok(c)
+                saved = asdict(c)
+                if width == 0:
+                    del saved["spatial_width"]  # config from an older checkpoint
+                module = LitAE(saved)
+                module.net.load_state_dict(net.state_dict())
+                x = torch.randn(1, 3, 32, 48)
+                torch.testing.assert_close(module.net(x), net(x))
 
 
 class RefineTests(unittest.TestCase):

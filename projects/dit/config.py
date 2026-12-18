@@ -134,6 +134,7 @@ class AEConfig(RunConfig):
     latent_dim: int = 16  # channels per token (quantizer none); fsq uses len(levels)
     levels: list[int] = field(default_factory=lambda: [8, 8, 8, 5, 5, 5])  # fsq levels per channel: the codebook has prod(levels) entries
     pos_grid: int = 16  # side of the learned position grid, resized to each image's patch grid
+    spatial_width: int = 16  # decoder feature channels during progressive upsampling to RGB; 0 = the original linear RGB patch projection
     rope: bool = False  # 2D rotary embedding on the patch tokens' attention (the learned absolute grid stays; the latent tokens are not rotated); head dim must divide by 4
     swiglu: bool = False  # SwiGLU MLPs (the same parameter count as the GELU ones)
     rmsnorm: bool = False  # RMSNorm in place of LayerNorm
@@ -181,6 +182,11 @@ class AEConfig(RunConfig):
     grad_clip: float = 1.0
     ema: float = 0.999
     log_every: int = 50
+
+    @classmethod
+    def from_dict(cls, d: dict):
+        # Checkpoints saved before the spatial head only have the linear RGB projection.
+        return super().from_dict({"spatial_width": 0, **d})
 
 
 @dataclass

@@ -85,7 +85,11 @@ None of these has been run on the real data or the GPU; the CPU checks cover the
 DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageData` in `data.py`.
 
 - **Network.** A ViT encoder reads the patches plus `--num-tokens` learned latent tokens and keeps only the latent tokens; a ViT decoder
-  gets those tokens beside one mask token per patch and writes the pixels. 22.3M parameters by default (width 384, depth 6, patch 16).
+  gets those tokens beside one mask token per patch. A convolutional head (`--spatial-width 16`) mixes neighboring patch features and
+  upsamples them in learned 2× stages before writing RGB. `--spatial-width 0` selects the original linear RGB patch projection, which
+  existing checkpoints still use automatically when loaded for inference or scoring. With `--init`, match the source run's
+  `--spatial-width` to keep its output head. To try the new head on an old tokenizer, pass `--init <ckpt> --train decoder-head` and
+  match the other architecture flags; the spatial head starts fresh and the encoder stays frozen.
   The latent is `num_tokens` x `channels` (256 x 16 = 4,096 numbers) whatever the image size: only the patch grid grows with it. Position
   embeddings are one learned grid, resized to the image, so a model trained at 256 px also decodes 512 px (what it gets wrong there is
   what `--init` at `--size 512` adapts).
@@ -110,7 +114,7 @@ DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageDa
   `middle` or parameter-name prefixes; `--gan-start` delays the GAN by some steps. With a GAN the tokenizer's and the discriminator's gradients are clipped separately (`--grad-clip` each) and their norms logged as `stats/grad_norm_g` / `stats/grad_norm_d` (the generic `stats/grad_norm` is the joint one, before clipping).
 
 - **Sharper, faster-converging variants (flags, all off by default).**
-  - `--refine-width 32` (`--refine-layers 3`): a small convolutional head after the decoder's unpatchify, added residually and starting as the
+  - `--refine-width 32` (`--refine-layers 3`): a small convolutional head on the RGB output, added residually and starting as the
     identity (its last convolution is zero-initialised). It mixes pixels across the 16 px patch boundaries, where the seams are. Cost per image at 256 px,
     forward plus backward: +4.3 GFLOP (7%) at width 32, +1.2 GFLOP (2%) at width 16, on a 59 GFLOP model. `--train decoder-head` includes it, so a `--init` run can add it to a finished tokenizer.
   - `--edge-weight 1.0`: a multi-scale L1 between the images' finite-difference gradients (3 scales), for sharper edges with no extra network.
