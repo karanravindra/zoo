@@ -2,7 +2,7 @@
 
 The views live on W&B and this file is their source: run the command again after changing it and the views are rebuilt in
 place (their URLs are kept in `<runs>/gpt/workspaces.json`; `--new` makes fresh ones). Hand edits in the UI are overwritten.
-Every view shows only the 2,048-token-block runs (the older 256-token study stays out of the way).
+Pretraining views show only the 2,048-token-block runs (the older 256-token study stays out of the way).
 
   training  loss, optimisation and throughput curves of every run, against steps and FLOPs
   evals     the full evaluation suite (`eval/<task>/<metric>`, 230 values a run) of the 20-tokens-per-parameter models:
@@ -10,6 +10,8 @@ Every view shows only the 2,048-token-block runs (the older 256-token study stay
   lr        the learning-rate sweep: final loss and bits per byte against the peak LR, one colour per model size
   tokens    the token budget: final loss against tokens per parameter at the working LR, one colour per model size
   moe       MoE against dense at equal active size: final loss against active and total parameters, the cooldown curves, the L=6 sweeps (LR, experts, balance weight), router balance
+  sft       assistant loss and instruction evaluation, including reader diagnostics
+  grpo      reader policy optimization, mixed-group search and learning
 
 A run's `eval/...` numbers are in its summary (one history row at its last step), so the panels read them as summary metrics.
 """
@@ -181,7 +183,52 @@ def moe() -> tuple[list[ws.Section], list]:
     return sections, [BLOCK, GROUP.isin(["moe", "tpp", "lr"]), ws.Config("tokens_per_param").isin([0, 20]), ws.Config("cooldown") >= 1]
 
 
-VIEWS = {"training": ("Training", training), "evals": ("Evals", evals), "lr": ("LR sweep", lr), "tokens": ("Token budget", tokens), "moe": ("MoE vs dense", moe)}
+def sft() -> tuple[list[ws.Section], list]:
+    sections = [
+        note("**Supervised fine-tuning** on assistant content and turn endings. Legacy runs weight assistant tokens equally; "
+             "reader-v1 weights conversations equally, so their loss curves are not directly comparable. "
+             "Chat eval scores exact, independently authored instructions and records whether the model ends its turn."),
+        ws.Section(name="Loss", is_open=True, panels=grid([
+            curve("train assistant loss", "train/loss", smooth=0.9),
+            curve("held-out assistant loss", "val/loss"),
+            curve("held-out content loss", "val/loss_content"),
+            curve("held-out turn-ending loss", "val/loss_end"),
+            curve("gradient clipping fraction per epoch", "train/grad_clip_fraction_epoch"),
+        ])),
+        ws.Section(name="Instruction eval", is_open=True, panels=grid([
+            wr.BarPlot(title="accuracy and turn ending", metrics=[
+                wr.SummaryMetric("chat_eval/acc"), wr.SummaryMetric("chat_eval/end_rate"),
+            ], orientation="h"),
+            wr.BarPlot(title="grounded QA and turn ending", metrics=[
+                wr.SummaryMetric("grounded_chat_eval/passage_qa/acc"), wr.SummaryMetric("grounded_chat_eval/end_rate"),
+            ], orientation="h"),
+        ])),
+    ]
+    return sections, [GROUP == "sft"]
+
+
+def grpo() -> tuple[list[ws.Section], list]:
+    sections = [
+        note("**Reader GRPO.** `train/reward` covers accepted mixed correct/incorrect groups; `train/reward_all` covers all sampled groups. "
+             "One on-policy update per batch leaves policy-ratio clipping inactive; gradient norm clipping remains active. "
+             "The default 80-group search cap aborts the update if too few mixed groups are found."),
+        ws.Section(name="Learning", is_open=True, panels=grid([
+            curve("loss", "train/loss"),
+            curve("KL to reference", "train/kl"),
+            curve("reward (accepted mixed groups only)", "train/reward"),
+            curve("reward (all sampled groups)", "train/reward_all"),
+        ])),
+        ws.Section(name="Search and timing", is_open=True, panels=grid([
+            curve("mixed group rate", "train/mixed_rate"),
+            curve("groups searched and learned", "train/search_groups", "train/learning_groups"),
+            curve("search and learning seconds", "train/search_seconds", "train/learning_seconds"),
+        ])),
+    ]
+    return sections, [GROUP == "grpo"]
+
+
+VIEWS = {"training": ("Training", training), "evals": ("Evals", evals), "lr": ("LR sweep", lr), "tokens": ("Token budget", tokens), "moe": ("MoE vs dense", moe),
+         "sft": ("SFT", sft), "grpo": ("GRPO", grpo)}
 
 
 def build(entity: str, key: str) -> ws.Workspace:

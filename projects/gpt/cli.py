@@ -4,6 +4,13 @@
   uv run projects/gpt/cli.py tokenizer [--name base]           one BPE of 32,768 on a byte-balanced sample of the sources, and its 4,096 ... 24,576 prefixes
   uv run projects/gpt/cli.py encode [--tokenizer base]         encode the sources with every size of a tokenizer set into token shards
   uv run projects/gpt/cli.py pretrain [flags]                  pretrain on a mix of the encoded sources (--tokenizer, --vocab-size, --mix a=0.6,b=0.4)
+  uv run projects/gpt/cli.py prepare-sft [--mix ...]           prepare reproducible SFT splits
+  uv run projects/gpt/cli.py sft --base-ckpt <checkpoint>       train on assistant turns
+  uv run projects/gpt/cli.py reader-sft [flags]                train the reader-v1 preset
+  uv run projects/gpt/cli.py reader-eval <checkpoint>...       evaluate reader checkpoints
+  uv run projects/gpt/cli.py grpo --sft-ckpt <checkpoint>     optimize a selected reader checkpoint
+  uv run projects/gpt/cli.py chat --ckpt <checkpoint>          chat in the terminal
+  uv run projects/gpt/cli.py chat-eval <checkpoint>...         score the fixed instruction suite
   uv run projects/gpt/cli.py describe [model flags]            print torch's environment and a model's summary: no corpus, no training
   uv run projects/gpt/cli.py sample --ckpt <checkpoint> [flags]  continue a prompt
   uv run projects/gpt/cli.py prepare-evals [--source ...]      download the evaluation sets, save the validation documents' metadata
@@ -12,8 +19,8 @@
   uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from a source's validation split, print a few items of each
   uv run --group gpt projects/gpt/cli.py workspace [--views ...]  build (or rebuild in place) the W&B saved views: training, evals, lr, tokens, moe
 
-`<command> --help` lists a command's flags. Later stages (sft, dpo, grpo) will be one command each, taking the
-previous stage's checkpoint (`--base-ckpt`, `--sft-ckpt`). A run is a W&B run in the `gpt` project (group `pretrain`),
+`<command> --help` lists a command's flags. SFT takes the base stage's checkpoint (`--base-ckpt`).
+A run is a W&B run in the `gpt` project (group `pretrain`, `sft`, or `grpo`),
 with local files in `<runs>/gpt/<run id>/`: `checkpoints/` (the best by val/loss, plus last.ckpt), `config.json`,
 `csv/metrics.csv`.
 """
@@ -26,7 +33,10 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
-from config import BaselineConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, PrepareEvalsConfig, SampleConfig, SynthConfig, TokenizerConfig, WorkspaceConfig
+from config import (
+    BaselineConfig, ChatConfig, ChatEvalConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, GRPOConfig, PrepareEvalsConfig,
+    PrepareSFTConfig, ReaderEvalConfig, ReaderSFTConfig, SampleConfig, SFTConfig, SynthConfig, TokenizerConfig, WorkspaceConfig,
+)
 from data import consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
 
@@ -197,6 +207,13 @@ Command = (
     | Annotated[TokenizerConfig, tyro.conf.subcommand("tokenizer")]
     | Annotated[EncodeConfig, tyro.conf.subcommand("encode")]
     | Annotated[Config, tyro.conf.subcommand("pretrain")]
+    | Annotated[PrepareSFTConfig, tyro.conf.subcommand("prepare-sft")]
+    | Annotated[SFTConfig, tyro.conf.subcommand("sft")]
+    | Annotated[ReaderSFTConfig, tyro.conf.subcommand("reader-sft")]
+    | Annotated[ReaderEvalConfig, tyro.conf.subcommand("reader-eval")]
+    | Annotated[GRPOConfig, tyro.conf.subcommand("grpo")]
+    | Annotated[ChatConfig, tyro.conf.subcommand("chat")]
+    | Annotated[ChatEvalConfig, tyro.conf.subcommand("chat-eval")]
     | Annotated[DescribeConfig, tyro.conf.subcommand("describe")]
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
     | Annotated[PrepareEvalsConfig, tyro.conf.subcommand("prepare-evals")]
@@ -227,6 +244,30 @@ def main(cmd: Command) -> None:
             describe(cmd)
         case Config():
             pretrain(cmd)
+        case PrepareSFTConfig():
+            from sft_data import prepare_sft
+
+            prepare_sft(cmd)
+        case SFTConfig():
+            from sft import train_sft
+
+            train_sft(cmd)
+        case ReaderEvalConfig():
+            from reader_eval import run_reader_eval
+
+            run_reader_eval(cmd)
+        case GRPOConfig():
+            from grpo import train_grpo
+
+            train_grpo(cmd)
+        case ChatConfig():
+            from chat import run_chat
+
+            run_chat(cmd)
+        case ChatEvalConfig():
+            from chat_eval import run_chat_eval
+
+            run_chat_eval(cmd)
         case SampleConfig():
             sample(cmd)
         case SynthConfig():

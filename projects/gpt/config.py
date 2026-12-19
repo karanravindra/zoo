@@ -338,11 +338,111 @@ class SynthConfig:
 
 
 @dataclass
+class PrepareSFTConfig:
+    """Build reproducible SFT splits."""
+
+    mix: Literal["smol-smoltalk", "short-instructions", "grounded-instructions", "reader-v1", "reader-v2"] = "smol-smoltalk"
+    tokenizer: str = "base"
+    vocab_size: int = 16384
+    max_length: int = 1024  # discard complete conversations longer than this many tokens
+    train_examples: int = 0  # 0 uses the preset's default count
+    val_examples: int = 500
+    seed: int = 0
+    out: str = ""  # default: <data>/gpt/sft/<mix>.json
+
+
+@dataclass(kw_only=True)
+class SFTConfig(RunConfig):
+    """Fine-tune a base checkpoint on assistant turns, starting from its EMA weights."""
+
+    base_ckpt: str
+    data: str = ""  # default: <data>/gpt/sft/smol-smoltalk.json
+    epochs: int = 1
+    batch_size: int = 8
+    lr: float = 1e-4
+    grad_clip: float = 1.0
+    warmup: int = 50
+
+
+@dataclass(kw_only=True)
+class ReaderSFTConfig(SFTConfig):
+    """Reader SFT: one pass, equal weight per conversation, and step snapshots."""
+
+    base_ckpt: str = "runs/gpt/b81a9c21/checkpoints/last.ckpt"
+    data: str = "data/gpt/sft/reader-v1.json"
+    batch_size: int = 16
+    lr: float = 5e-5
+    warmup: int = 100
+
+
+@dataclass(kw_only=True)
+class GRPOConfig(RunConfig):
+    """Optimize a selected reader SFT checkpoint with group-relative policy optimization."""
+
+    sft_ckpt: str  # selected SFT checkpoint file, not a run directory
+    data: str = "data/gpt/sft/reader-v1.json"  # reader dataset containing RL prompts
+    max_steps: int = 50  # optimizer steps
+    epochs: int = 1  # maximum passes over the prompts
+    grad_clip: float = 1.0  # maximum gradient norm
+    lr: float = 1e-6  # AdamW learning rate
+    lr_schedule: Literal["constant", "cosine", "linear", "onecycle"] = "constant"  # learning-rate schedule
+    warmup: int = 0  # warmup optimizer steps
+    ema: float = 0.0  # EMA decay; 0 disables averaging
+    num_workers: int = 0  # data-loading workers
+    log_every: int = 1  # logging interval in steps
+    compile: bool = False  # compile the policy network
+    group_size: int = 8  # completions sampled per prompt
+    groups_per_step: int = 8  # informative prompt groups per optimizer step
+    max_groups_per_step: int = 80  # maximum sampled prompt groups per optimizer step
+    max_new_tokens: int = 32  # maximum tokens in each completion
+    temperature: float = 1.0  # sampling temperature
+    kl_beta: float = 0.02  # reference-policy KL penalty coefficient
+    clip_eps: float = 0.2  # policy-ratio clipping threshold
+
+
+@dataclass
+class ReaderEvalConfig:
+    """Evaluate reader checkpoints or run directories."""
+
+    ckpts: Positional[tuple[Path, ...]]
+    data: Path = Path("data/gpt/sft/reader-v1.json")
+    split: Literal["dev", "test", "rl"] = "dev"
+    limit: int = 0
+    samples: int = 32
+    sample_top: int = 2
+    group_size: int = 8
+    max_new_tokens: int = 96
+    seed: int = 0
+    wandb: bool = True
+
+
+@dataclass
+class ChatConfig:
+    """Chat with a GPT checkpoint in the terminal."""
+
+    ckpt: Path  # checkpoint file or a run directory (its checkpoints/last.ckpt)
+    max_new_tokens: int = 128
+    temperature: float = 0.7  # 0 for greedy decoding
+    top_k: int = 40  # 0 to sample from the full vocabulary
+    repetition_penalty: float = 1.0  # > 1 discourages repeating tokens, including words from the prompt
+
+
+@dataclass
+class ChatEvalConfig:
+    """Score greedy generations on the fixed instruction suite."""
+
+    ckpts: Positional[tuple[Path, ...]]  # checkpoint files, or run directories (their checkpoints/last.ckpt)
+    suite: Literal["instruction", "grounded", "squad32"] = "instruction"  # fixed instruction, grounded QA and rewrites, or SQuAD short-answer checks
+    max_new_tokens: int = 96
+    wandb: bool = True  # log last.ckpt scores to the run's W&B summary
+
+
+@dataclass
 class WorkspaceConfig:
     """Build the project's W&B saved views (`workspace.py`): training curves, the evaluation suite, the learning-rate sweep, the token budget and MoE against dense. Needs `uv run --group gpt`."""
 
     entity: str = ""  # the W&B entity that holds the gpt project (default: the logged-in account)
-    views: tuple[Literal["training", "evals", "lr", "tokens", "moe"], ...] = ()  # which views to build, () = all of them
+    views: tuple[Literal["training", "evals", "lr", "tokens", "moe", "sft", "grpo"], ...] = ()  # which views to build, () = all of them
     new: bool = False  # make new saved views even where an earlier run of this command recorded one (otherwise that view is rebuilt in place)
     dry_run: bool = False  # build the views and print their run filters and panels, save nothing (no network)
 

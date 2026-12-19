@@ -2,12 +2,12 @@
 
 A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix, `--input-proj` adds a dim x dim linear after the embedding lookup),
 pretrained on a mix of token corpora (FineWeb-Edu by default; Wikipedia, code, math, books and chat are the other sources; about 5.9M parameters with the defaults). Each source is stored as token
-shards, and SFT, DPO and GRPO will be further stages of this project, each starting from the previous stage's checkpoint. Phase 0, a scaling study on TinyStories and Muon
+shards. SFT starts from a pretrained checkpoint and trains on assistant replies; reader GRPO follows a selected SFT snapshot. OPD is planned. Phase 0, a scaling study on TinyStories and Muon
 runs on FineWeb-Edu, is behind us: its analysis commands, sweeps and write-up are at the git tag `gpt-phase0` (`git show gpt-phase0:projects/gpt/README.md`).
 
 | | |
 | --- | --- |
-| W&B project | `gpt`, group `pretrain` (later `sft`, `dpo`, `grpo`) |
+| W&B project | `gpt`, groups `pretrain`, `sft` and `grpo` |
 | Data | `<DATA_ROOT>/gpt/{raw,tokenizers,tokens}/`: raw text per source, tokenizer sets, token shards per tokenizer, size and source (see "Data pipeline") |
 | Local run files | `<RUNS_ROOT>/gpt/<run id>/` |
 | Extra dependencies | none |
@@ -194,17 +194,134 @@ off a constant-LR run: set `--max-flops` so that max steps minus N is the checkp
 
 `pretrain --resume <ckpt> --max-flops <TOTAL>` continues a run: weights, EMA, optimizer, step and token count come from the checkpoint, and the data continues on windows it has not seen. The training order is a fixed permutation of the corpus seeded by `--seed` (`data.PermSampler`), and every checkpoint records how many windows were consumed (`data_order`). `--max-flops`/`--tokens-per-param`/`--max-steps` are the run's total, so raise them; the model and optimizer flags must equal the checkpoint's (a mismatch is an error naming the flags), and the LR must be `constant` (a decaying schedule depends on the total length). Because a constant LR with EMA does not depend on the planned length, the first k steps of a long run equal a k-step run, so a resumed run is a longer run. The budget is capped at one pass over the corpus (the printed `WARNING` says so when `--max-flops` or `--tokens-per-param` asks for more): going further would repeat data. A checkpoint made before this flag has no `data_order`: `--resume` refuses it unless `--allow-repeat-data` (a fresh permutation then repeats about `windows seen / corpus` of the data). The resumed run is a new run id and W&B run; its step counter continues from the checkpoint. The mix, tokenizer and vocabulary must equal the checkpoint's (the data order is a plan over the mix's windows, `data.mix_plan`, rebuilt from them); the corpus cannot be extended in place.
 
+## Supervised fine-tuning
+
+**Target: a small reading and rewriting assistant.** The 12-layer base was pretrained only on FineWeb-Edu, with no separate code, math, or chat mix.
+Prioritize short answers grounded in supplied passages, explanations or rewrites that preserve source facts, and useful follow-ups when a user
+clarifies or corrects something. Judge correctness first, then length and turn endings. JSON is an optional way to deliver an answer, not a
+primary capability or a substitute for getting the answer right.
+
+The **reader-v1** mix targets 40k passage examples, 8k short answers, 8k matched swaps, 4k follow-ups and
+4k absent answers, with 8k examples reserved for RL and 512 each for dev and test. These are intended counts, not
+results. Prepare it once from the repository root, whether launching v1 or building v2:
+
+```bash
+uv run projects/gpt/cli.py prepare-sft --mix reader-v1 --max-length 512 --val-examples 512
+```
+
+**reader-v2** extends the existing full `data/gpt/sft/reader-v1.json` without changing it: 16k synthetic
+corrections, 8k synthetic missing-field questions, 16k SmolTalk rewrites, 16k SmolTalk summaries and 8k
+short Smol-SmolTalk instructions. It retains v1's validation, dev, test and RL panels exactly. It requires
+the v1 artifact and the pinned Hugging Face datasets in the local cache; the following forbids downloads:
+
+The 8k missing-field questions are paired with the first question of 8k corrections: the question and
+two other facts match, while the queried fact is replaced by an unrelated note. Both variants include the
+same missing-answer instruction, so it is not itself a negative-case cue. Correction follow-ups retain four
+wordings and identify their item, allowing deduplication without collapsing those wordings.
+
+```bash
+HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HOME=/mnt/ai/data/hf uv run projects/gpt/cli.py prepare-sft --mix reader-v2 --max-length 512 --val-examples 512
+```
+
+V2 fixes seed 0, base vocabulary 16384, length 512 and validation 512. It keeps whole conversations, system
+turns and assistant-only masks, deduplicates individual normalized user turns against v1, the panels and
+other additions (even when system messages differ), and screens long held-out passage prefixes. This is not
+a semantic leakage guarantee. Rewrites reject common editing commentary and numeric literals not present in
+user input, and all external replies are length-limited; responses are never edited. These heuristics do not
+guarantee factual fidelity or preservation of every qualifier, nor exclude all commentary or unsupported numbers.
+Summaries also reject detected violations of explicit person-pronoun bans and unusually large or consecutive
+clusters of content words absent from the user text. Lexical matching can reject valid paraphrases and miss
+hallucinations, implicit constraints, and forms of unsupported content.
+Inspect samples before use. Source revisions, rejection counts, token counts and the v1 file hash are recorded
+in the artifact. Reader-v2 uses the same per-conversation loss and evaluation/GRPO guards as v1; use its own
+data file consistently because GRPO checks the SFT dataset hash.
+
+Once the desired dataset is prepared, choose **one** launcher; neither prepares data:
+
+```bash
+bash projects/gpt/sweeps/reader.sh            # reader-v1 (default)
+# OR
+bash projects/gpt/sweeps/reader.sh reader-v2  # reader-v2
+```
+
+Prefix the chosen command with `DRY=1` to print its commands without running them.
+
+The optional argument selects the prepared dataset (default `reader-v1`). For `reader-v2`, the launcher also runs
+`chat-eval <selected snapshot> --suite grounded` for manual rewrite inspection; it does not suggest the v1 GRPO launcher.
+
+The launcher trains `sft-l12-t30-reader-v1` or `sft-l12-t30-reader-v2` from `b81a9c21/checkpoints/last.ckpt`, batch 16, LR 5e-5, warmup 100,
+one epoch, clip 1, cosine decay and no EMA, then runs reader evaluation on the new run's dev split. It fails
+if run discovery is ambiguous, and respects `ZOO_DATA_ROOT` and `ZOO_RUNS_ROOT`. The reader-v1 data opts into
+per-conversation loss and five live-weight snapshots (10%, 25%, 50%, 75%, 100%). Reader evaluation scores the five,
+samples 32 responses from each of the top two, and writes reports with a recommendation; prefer that recommendation
+over choosing solely by `val/loss`. `reader-eval` accepts positional checkpoint files or run directories; defaults are
+`--split dev` (also `test` or `rl`), `--samples 32`, `--sample-top 2`, `--group-size 8`,
+`--max-new-tokens 96`, and `--seed 0`. The dev recommendation writes the absolute snapshot path to
+`<sft-run>/reader_eval/selected.txt`. The launcher then screens that snapshot on 200 RL examples with eight
+32-token samples each and, for v1, prints the separate GRPO command; it does not start GRPO or evaluate the test split.
+
+Review the reports before deciding whether to run GRPO: look for at least 20% mixed correct/incorrect groups and
+credible short-QA accuracy. These are manual screens, not enforced thresholds. For v1 only, after review, run the
+printed command, or:
+
+```bash
+DRY=1 bash projects/gpt/sweeps/reader_grpo.sh <sft-run>
+bash projects/gpt/sweeps/reader_grpo.sh <sft-run>
+```
+
+The second launcher reads and validates `selected.txt`, trains `grpo-l12-t30-reader-v1`, and compares the SFT
+snapshot with GRPO steps 10, 25 and 50 on the same dev set (`--sample-top 4`). Defaults are 50 updates, eight groups
+of eight, 32 generated tokens, temperature 1, up to 80 groups per step, LR 1e-6, KL beta 0.02 and clip epsilon 0.2.
+If the 80-group cap is reached without enough mixed groups, the update aborts. There is one on-policy update per batch,
+so policy-ratio clipping is inactive (the ratio is 1); gradient norm clipping remains active.
+It does not evaluate test. Optionally run historical checks separately, using the selected snapshot file:
+
+```bash
+uv run projects/gpt/cli.py chat-eval <selected-snapshot.ckpt> --suite grounded
+uv run projects/gpt/cli.py chat-eval <selected-snapshot.ckpt> --suite squad32
+```
+
+Inspect responses and grounded rewrite fidelity manually: small screens and exact-match metrics alone do not
+establish general ability. Keep the test split held out for final assessment, not snapshot selection.
+
+`prepare-sft` shuffles the pinned [Smol-SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) train and test splits with a fixed seed.
+It keeps 20,000 train and 500 validation conversations that fit in 1,024 tokens at vocabulary 16,384, with repeated first user prompts excluded across both splits.
+The encoded file is `data/gpt/sft/smol-smoltalk.json`; both runs use that file and the same shuffle seed. Preparation can write an alternate file with `--out`, selected during training with `--data`.
+
+`prepare-sft --mix short-instructions` builds a separate `data/gpt/sft/short-instructions.json`: 30,000 SmolTalk examples
+(equal parts Magpie, constraints, and rewrite), 10,000 SQuAD 1.1, 3,000 Dolly closed QA/extraction/classification, and
+1,500 Everyday Conversations. It holds out 500 validation examples, filters per-source reply lengths, deduplicates by
+the sequence of user turns, and records the actual prompt-plus-reply and assistant-only token counts by source. Select
+it with `sft --data data/gpt/sft/short-instructions.json`.
+
+`prepare-sft --mix grounded-instructions` builds `data/gpt/sft/grounded-instructions.json` for this target: more SQuAD, SmolTalk
+rewrite and summarization, plus constraints, some Magpie, Dolly, and Everyday Conversations. A small, disjoint SQuAD slice asks for
+simple JSON directly or in a follow-up; it uses the same reference spans as the plain-text task. Start from the same pretrained
+checkpoint when comparing with the short-instructions run.
+
+SFT loads the base checkpoint's EMA weights and starts a fresh optimizer in bf16. The default run is one epoch at peak LR `1e-4`.
+Loss is on assistant content and `<|im_end|>` only. Legacy SFT `val/loss` is assistant-token-weighted; reader-v1 uses an equal-weight per-conversation mean, so the two are not directly comparable.
+`cli.py chat --ckpt runs/gpt/<sft-run-id>` opens an interactive chat using the same template and keeps recent turns in context.
+Type `:reset` to clear history or `:quit` to exit. Use `--temperature 0 --repetition-penalty 1` for the same greedy decoding as `chat-eval`.
+`chat-eval` takes either run directories or checkpoint files, including base checkpoints. It runs 120 fixed, checkable cases across JSON, extraction, short-passage QA, formatting, and multi-turn corrections.
+It saves each generated answer and the scores in `chat_eval.json` (or `chat_eval-<checkpoint stem>.json`) and logs `chat_eval/*` for `last.ckpt` to W&B, unless `--no-wandb` is set.
+Use the same generation budget for comparisons. This suite measures specific instruction-following behaviors; writing quality still needs human review.
+`chat-eval --suite grounded` adds a separate, fixed panel of grounded QA, follow-ups, JSON as a requested output format, and six rewrites.
+It saves `grounded_chat_eval.json`; the exact accuracy excludes the rewrites, whose responses and fidelity rubrics are included for manual review.
+
 ## W&B workspaces
 
 `uv run --group gpt projects/gpt/cli.py workspace` builds the project's saved views on W&B. `workspace.py` is their source: change it and run the command again, which rebuilds each view in place at its URL
 (the URLs are kept in `<runs>/gpt/workspaces.json`; `--new` makes fresh views, `--views evals lr` picks some, `--dry-run` prints them without touching W&B). A hand edit in the UI is overwritten by the next run.
-Every view shows only the 2,048-token-block runs, so the older 256-token study stays out of the way.
+The pretraining views show only the 2,048-token-block runs, so the older 256-token study stays out of the way.
 
 - **Training**: every run's train and val loss and bits per byte against steps and against FLOPs, the learning rate, gradient norm, update ratio, weight norm and steps per second.
 - **Evals**: the full evaluation suite of the 20-tokens-per-parameter models (the constant-LR trunks are left out): nine scores against parameters, val bits per byte against FLOPs, bars per model, bits per byte by position in the window, and a parallel-coordinates overview.
 - **LR sweep**: group `lr` at 20 tokens per parameter: final loss, bits per byte and BLiMP against the peak LR, coloured by layers (the fp8 and seed repeats sit on their bf16 twin's x, so they show the noise).
 - **Token budget**: groups `tpp` and `lr` at the working LR (x0.7) and 5, 10, 20 or 40 tokens per parameter: final loss and bits per byte against the budget, and loss against FLOPs.
 - **MoE vs dense**: the annealed runs of group `moe` (the cooldown branches; the trunks are left out) against the dense 20-tokens-per-parameter runs of groups `tpp` and `lr`: final loss against active and total parameters, the cooldown curves, the sweeps (LR, experts, balance-loss weight), router balance, steps per second and the evals (a MoE run shows them once its full `cli.py eval` has run).
+- **SFT**: assistant train and validation loss, reader content and turn-ending validation losses, gradient clipping fraction and fixed instruction eval scores for group `sft`. Legacy loss is token-weighted; reader-v1 loss is per conversation.
+- **GRPO**: group `grpo` learning loss, KL, mixed-group rate, search and learning group counts and timing. `train/reward` covers accepted mixed groups only; `train/reward_all` covers all sampled groups. One on-policy update per batch leaves policy-ratio clipping inactive, while gradient norm clipping remains active; the default 80-group cap aborts an update if search finds too few mixed groups.
 
 **Keep the views up to date.** They read names and values that this project changes, so a change to any of these also edits `workspace.py` (in the same commit) and is followed by `cli.py workspace`:
 a metric name that is logged (`train/…`, `val/…`, `perf/…`, `stats/…`, `eval/…`) or an evaluation task; a sweep's group or name scheme; a new stage (sft, dpo, grpo) or sweep, which gets its own view; and the values the filters
