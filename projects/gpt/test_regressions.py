@@ -1317,7 +1317,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(set(choices), set(workspace.VIEWS))  # `--views` offers exactly the views that exist
         for key in workspace.VIEWS:
             view = workspace.build("nobody", key)
-            self.assertIn('Config("block_size") == 2048', view.runset_settings.filters)  # the old 256-token study is never shown
+            if key in ("sft", "grpo"):
+                self.assertIn(f'Metric("Group") == {key!r}', view.runset_settings.filters)
+            else:
+                self.assertIn('Config("block_size") == 2048', view.runset_settings.filters)  # the old 256-token study is never shown
             panels = [p for section in view.sections for p in section.panels]
             self.assertTrue(panels)
             for panel in panels:
