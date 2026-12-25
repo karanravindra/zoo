@@ -2,6 +2,7 @@
 /runs
 /tmp/
 /play/.data/
+/play/results/**/*.pt
 
 # Python
 __pycache__/

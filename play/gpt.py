@@ -3,18 +3,23 @@
 A small char-level GPT on tiny Shakespeare, in plain PyTorch.
 To try an idea, copy the file (cp play/gpt.py play/my_idea.py) and edit `Attention`.
 
-Run: uv run play/gpt.py  (losses also go to play/results/gpt.csv, named after the file)
+Run: uv run play/gpt.py  (each run saves its losses and a copy of this file in
+play/results/gpt/, named by start time; add --save to keep the weights as a .pt)
 
 Answer: not run yet
 """
 
+import argparse
 import csv
+import shutil
+import time
 import urllib.request
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.flop_counter import FlopCounterMode
 
 SEED = 0
 BLOCKS = 4
@@ -30,7 +35,8 @@ SAMPLE_CHARS = 500
 
 URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
 DATA = Path(__file__).parent / ".data" / "tinyshakespeare.txt"
-RESULTS = Path(__file__).parent / "results" / f"{Path(__file__).stem}.csv"
+RUN = time.strftime("%Y-%m-%d_%H-%M-%S")
+RESULTS = Path(__file__).parent / "results" / Path(__file__).stem / f"{RUN}.csv"
 
 
 class Attention(nn.Module):
@@ -126,7 +132,21 @@ def generate(model, idx, new_tokens):
     return idx
 
 
+def count_flops(model, x):
+    """FLOPs of one forward pass (a multiply-add is 2). Call it while the model is on
+    the CPU: on MPS the counter silently skips attention."""
+    model.eval()
+    with torch.no_grad(), FlopCounterMode(display=False) as counter:
+        model(x)
+    model.train()
+    return counter.get_total_flops()
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--save", action="store_true", help="save the final weights (.pt)")
+    args = parser.parse_args()
+
     torch.manual_seed(SEED)
     device = (
         "cuda"
@@ -136,9 +156,12 @@ def main():
         else "cpu"
     )
     chars, train_ids, val_ids = load_data()
-    model = GPT(len(chars)).to(device)
+    model = GPT(len(chars))
     params = sum(p.numel() for p in model.parameters())
+    flops = count_flops(model, torch.zeros((1, CONTEXT), dtype=torch.long))
     print(f"{device}, vocab {len(chars)}, {params:,} parameters")
+    print(f"{flops:,} forward FLOPs per sequence of {CONTEXT} tokens")
+    model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
 
     # Batches have their own generators: a variant that draws more or fewer random
@@ -147,7 +170,9 @@ def main():
     val_rng = torch.Generator().manual_seed(SEED + 1)
     val_batches = [get_batch(val_ids, val_rng, device) for _ in range(EVAL_BATCHES)]
 
-    RESULTS.parent.mkdir(exist_ok=True)
+    RESULTS.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(__file__, RESULTS.with_suffix(".py"))  # the code behind these numbers
+    print(f"saving to {RESULTS}")
     with RESULTS.open("w", newline="") as f:
         csv.writer(f).writerow(["step", "train_loss", "val_loss"])
 
@@ -170,6 +195,11 @@ def main():
             with RESULTS.open("a", newline="") as f:
                 csv.writer(f).writerow([step, train_loss, val_loss])
             losses = []
+
+    if args.save:
+        weights = {k: v.cpu() for k, v in model.state_dict().items()}
+        torch.save(weights, RESULTS.with_suffix(".pt"))
+        print(f"weights in {RESULTS.with_suffix('.pt')}")
 
     model.eval()
     start = torch.zeros((1, 1), dtype=torch.long, device=device)  # id 0 is "\n"
