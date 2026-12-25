@@ -202,6 +202,26 @@ uv run --group dit projects/dit/cli.py ae --init <ckpt> --train decoder-head --g
 
 Not done yet: no `encode`-only command, and the tokens are not spatial (see below).
 
+### Recurrent patch reads (`ae --num-reads`)
+
+`--num-reads 0` (default, including older checkpoints) runs joint attention over patches and latents. With `--num-reads 2 --depth 6`,
+the encoder uses latent queries to read the same positioned patch embeddings in blocks 1 and 4, with two latent self-attention
+blocks after each read. The two reads have separate weights. The decoder runs four code-only blocks, writes to positioned patch
+queries by cross-attention, then runs one patch self-attention block before the RGB head. Only the bottleneck codes pass between
+encoder and decoder. `--rope` rotates spatial keys on reads and spatial queries on the write.
+
+```sh
+args=(--dataset afhq_v2 --size 256 --epochs 10 --lr 2e-3 --min-lr-ratio 0.1 --muon-lr 2e-2 --optimizer muon
+      --width 128 --heads 2 --depth 6 --mlp-ratio 3 --num-tokens 128 --quantizer fsq --rope --swiglu --rmsnorm
+      --refine-width 16 --refine-layers 3 --lpips-net none --batch-size 16)
+uv run --group dit projects/dit/cli.py ae "${args[@]}" --num-reads 2 --name afhq-read2
+```
+
+In bash or zsh, append `--no-compile` for eager execution on Mac. Compare `--num-reads 0` (joint), `1` (single read) and `2`
+at the same batch size and seed. Measure time to the same `val/psnr` and inspect `val/recon`. On CUDA, time the full step without
+data loading or logging with `uv run --group dit projects/dit/cli.py bench "${args[@]}" --variants dense --full --num-reads 2`.
+The 128-code example is for reconstruction; use a square token count for the downstream DiT.
+
 ### Training the DiT on our tokenizer
 
 ```sh

@@ -125,6 +125,7 @@ class AEConfig(RunConfig):
     patch_size: int = 16  # pixels per patch side
     width: int = 384  # transformer width (a multiple of heads)
     depth: int = 6  # blocks in the encoder and in the decoder
+    num_reads: int = 0  # 0 = full joint attention; >0 = this many evenly spaced patch reads into latents, then a cross-attention decoder
     heads: int = 6
     mlp_ratio: float = 4.0
     enc_registers: int = 0  # extra learned tokens in the encoder that are read and written by the attention but dropped at the output (ViT registers): scratch space kept out of the latent tokens
