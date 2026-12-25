@@ -1003,6 +1003,47 @@ class ImportCostTests(unittest.TestCase):
 
 
 class ValScheduleTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "needs CUDA BF16")
+    def test_fused_lightning_clips_once_per_accumulated_update(self):
+        from dataclasses import asdict
+
+        norms = []
+
+        class Probe(pretrain.LitGPT):
+            def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+                self.assert_fused = optimizer.defaults["fused"]
+                super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+                norms.append(torch.nn.utils.get_total_norm([p.grad for p in self.parameters() if p.grad is not None]).item())
+
+        cfg = self.cfg(optimizer="fused_adamw", compile=False, fp8="off", loss="torch", precision="bf16-mixed",
+                       max_steps=2, warmup=0, batch_size=2, global_batch=64, grad_clip=0.01)
+        module = Probe(asdict(cfg))
+        trainer = L.Trainer(accelerator="gpu", devices=1, precision=cfg.precision, max_steps=2, accumulate_grad_batches=2,
+                            gradient_clip_val=cfg.grad_clip, enable_progress_bar=False, enable_model_summary=False,
+                            enable_checkpointing=False, logger=False, limit_val_batches=0)
+        trainer.fit(module, DataLoader(torch.randint(0, 32, (8, 17)), batch_size=2))
+        self.assertTrue(module.assert_fused)
+        self.assertEqual(len(norms), 2)
+        for norm in norms:
+            self.assertAlmostEqual(norm, cfg.grad_clip, places=5)
+
+    def test_fused_adamw_guard_and_clipping(self):
+        from dataclasses import asdict
+
+        module = pretrain.LitGPT(asdict(self.cfg(optimizer="fused_adamw")))
+        with self.assertRaisesRegex(ValueError, "one CUDA device"):
+            module.configure_optimizers()
+        params = list(module.parameters())
+        opt = torch.optim.AdamW(params)
+        for p in params:
+            p.grad = torch.full_like(p, 3.0)
+        module.configure_gradient_clipping(opt, 0.0, "norm")
+        self.assertTrue(all(torch.all(p.grad == 3) for p in params))
+        module.configure_gradient_clipping(opt, 0.75, "norm")
+        self.assertAlmostEqual(torch.nn.utils.get_total_norm([p.grad for p in params]).item(), 0.75, places=5)
+        with self.assertRaisesRegex(ValueError, "norm clipping"):
+            module.configure_gradient_clipping(opt, 1.0, "value")
+
     def test_core_tasks(self):
         from config import CORE_TASKS
 

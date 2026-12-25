@@ -114,6 +114,7 @@ Notes:
   alternating token-conditioned per-head V embeddings (MHA only, without registers or delta-net layers).
   These are experimental model changes;
   compare them separately and do not assume a throughput or quality improvement.
+- **Fused AdamW.** `--optimizer fused_adamw` selects PyTorch's fused update for single-GPU CUDA pretraining with `--precision bf16-mixed`. There is no loss scaling in this mode. The module applies the same global gradient norm clip after accumulation, before the update. Standard `adamw` remains the default. Fused and ordinary updates may differ numerically; start a fresh run and keep the same optimizer on resume.
 - **Muon.** `--optimizer muon` trains the 2D matrices inside the blocks (except a mixture of experts' routers) with Muon at `--muon-lr` (AdamW units, torch's `match_rms_adamw`;
   0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`.
 - **W&B sweeps.** A sweep over a boolean flag (`--val-by-pos`, `--doc-mask`) needs `${args_no_boolean_flags}` in its `command`: tyro takes a bare `--flag`, not `--flag=True`.
@@ -203,7 +204,7 @@ optimizer steps and tokens, medians, memory and the whole steps that fit `--budg
 2.5B, before validation-interval rounding or corpus limits). The budget is a projection. Each batch
 uses **one** micro-batch per step, so the number of tokens per update changes. `--ablations` adds
 individual batch-8 comparisons and fused AdamW at batch 16. `--fused-adamw` selects the PyTorch fused backend in this harness
-after manual gradient clipping; Lightning's mixed-precision clipping path needs separate verification.
+after manual gradient clipping. For the Lightning path use `--optimizer fused_adamw`.
 The profiler reports Unix timestamps for aligning telemetry, Dynamo counters during timing, and
 for `.json` traces the union of CUDA kernel intervals from first kernel start through last kernel end.
 This fraction measures gaps in GPU work; it cannot tell how fully each kernel uses the SMs.
@@ -235,6 +236,22 @@ The individual fast EMA (144.96 ms, 113,022 tokens/s) and fast document mask (14
 111,628 tokens/s) trials showed no speedup. Switching the block linears from FP8 to BF16
 gave 203.09 ms/step (80,674 tokens/s). Each is one process with the same timing protocol;
 small differences can reflect run-to-run variation. No training-quality comparison was made.
+
+**Cached FineWeb-Edu, Lightning training loop.** On the same GPU, the L12 settings above with
+four data workers, clipping at 1.0, and the usual logging calls and statistics gave:
+
+| Sequences | Tokens/update | AdamW tokens/s | Fused AdamW tokens/s |
+|---:|---:|---:|---:|
+| 8 | 16,384 | 104,865 | 110,439 |
+| 16 | 32,768 | 111,646 | 114,737 |
+
+Each rate uses the total time of two synchronized windows (1,966,080 tokens combined) after
+20 warmup steps, with other timing experiments between the windows. Windows have equal token
+counts but do not sample identical data offsets. GPU utilization averaged 98.5–99.4% in these
+windows. Dev mode excludes W&B, checkpoints and validation here. Faster throughput at batch 16
+comes with half the optimizer updates at equal tokens; convergence has not been compared.
+Use batch 8 with fused AdamW to keep the original step budget for a new run. Short logging
+and parameter-statistics ablations showed no clear improvement, so both remain enabled.
 
 The current user-measured synthetic L12 baseline was **144.802 ms/step, 113,147 tokens/s** versus
 **161.062 ms/step, 101,725 tokens/s** with fast norm, fast document mask and fast EMA combined.

@@ -287,14 +287,33 @@ class LitGPT(L.LightningModule):
                 callback.shadow[indices[id(head)]].copy_(callback.shadow[indices[id(emb)]])
         self.net.classifier_untied = True
 
+    def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        if self.cfg.optimizer != "fused_adamw":
+            return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+        # Lightning's AMP plugin rejects clipping for optimizers that can
+        # unscale internally. BF16 has no GradScaler: gradients are already
+        # unscaled here, after accumulation and before the optimizer update.
+        if gradient_clip_algorithm not in (None, "norm"):
+            raise ValueError("fused_adamw supports norm clipping only")
+        if gradient_clip_val:
+            params = [p for group in optimizer.param_groups for p in group["params"]]
+            torch.nn.utils.clip_grad_norm_(params, gradient_clip_val)
+
     def configure_optimizers(self):
         cfg = self.cfg
+        fused = cfg.optimizer == "fused_adamw"
+        if fused and (
+            self.device.type != "cuda" or cfg.precision != "bf16-mixed"
+            or getattr(self.trainer, "world_size", cfg.devices) != 1
+            or getattr(self.trainer, "precision", cfg.precision) != "bf16-mixed"
+        ):
+            raise ValueError("fused_adamw requires one CUDA device with bf16-mixed precision")
         named = list(self.net.named_parameters())
         muon = [p for n, p in named if cfg.optimizer == "muon" and p.ndim == 2 and n.startswith("blocks.") and not n.endswith("mlp.gate.weight")]  # torch's Muon takes 2D matrices only: the routed experts (stacked, 3D) and the routers stay on AdamW
         taken = {id(p) for p in muon}
         rest = [p for _, p in named if id(p) not in taken]
         groups = [{"params": [p for p in rest if p.ndim >= 2], "weight_decay": cfg.weight_decay}, {"params": [p for p in rest if p.ndim < 2], "weight_decay": 0.0}]
-        adamw = torch.optim.AdamW([g for g in groups if g["params"]], lr=cfg.peak_lr, betas=(0.9, cfg.beta2))  # not fused: Lightning's AMP plugin cannot clip the gradients of a fused optimizer
+        adamw = torch.optim.AdamW([g for g in groups if g["params"]], lr=cfg.peak_lr, betas=(0.9, cfg.beta2), fused=True if fused else None)
         opt = adamw
         if muon:
             matrices = torch.optim.Muon(muon, lr=cfg.muon_lr or cfg.peak_lr, weight_decay=cfg.weight_decay, momentum=cfg.muon_momentum, adjust_lr_fn="match_rms_adamw")

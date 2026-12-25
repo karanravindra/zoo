@@ -91,7 +91,7 @@ class Config(RunConfig):
     lr_width_exp: float = 0.0  # the peak is lr * (256 / dim) ** lr_width_exp: one learning-rate rule for a ladder of widths; 0 = lr as given
     weight_decay: float = 0.1  # AdamW, 2D parameters only
     beta2: float = 0.95  # AdamW
-    optimizer: Literal["adamw", "muon"] = "adamw"  # muon: Muon on the 2D matrices inside the transformer blocks, AdamW (`lr`, `weight_decay`, `beta2`) on the rest (embedding, input projection, norms)
+    optimizer: Literal["adamw", "fused_adamw", "muon"] = "adamw"  # fused_adamw: single CUDA device with bf16-mixed; muon: Muon on block matrices and AdamW on the rest
     muon_lr: float = 0.0  # peak LR of the Muon matrices, in AdamW units (torch's match_rms_adamw scaling); 0 = same as `lr`. Not scaled by lr_width_exp
     muon_momentum: float = 0.95  # Muon momentum (Nesterov)
     lr_schedule: Literal["constant", "cosine", "linear", "onecycle"] = "constant"  # no decay
