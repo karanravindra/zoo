@@ -22,16 +22,22 @@ class EMA(Callback):
     is about a ninth of the steps taken so far, which is the same share of training at every run length; a `decay` close
     enough to 1 (0.99999) keeps it so for any run you would make, and 0.999 caps the window at 1000 steps."""
 
-    def __init__(self, decay: float = 0.999) -> None:
+    def __init__(self, decay: float = 0.999, fast: bool = False) -> None:
         self.decay = decay
+        self.fast = fast
         self.updates = 0  # optimizer steps averaged so far, which sets the warm-up of the decay
         self.shadow: list[torch.Tensor] | None = None
         self._backup: list[torch.Tensor] | None = None
         self._step = 0  # the trainer's global step at the last batch: it moves only when the optimizer steps
+        self._fast_lists = None
 
     @staticmethod
     def _tensors(module: torch.nn.Module) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         return list(module.parameters()), list(module.buffers())
+
+    @staticmethod
+    def _fast_eligible(tensors: list[torch.Tensor]) -> bool:
+        return all(t.device.type == "cuda" for t in tensors)
 
     def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
         if self.shadow is None:  # a resumed run restores it in on_load_checkpoint
@@ -53,9 +59,28 @@ class EMA(Callback):
         self.updates += 1
         params, buffers = self._tensors(pl_module)
         n = len(params)
-        torch._foreach_lerp_(self.shadow[:n], [p.detach() for p in params], 1 - decay)
-        if buffers:
-            torch._foreach_copy_(self.shadow[n:], [b.detach() for b in buffers])
+        if self.fast and params and self._fast_eligible(params + buffers + self.shadow):
+            # Keep the same foreach kernels and tensor order as the ordinary path. Rebuild if a
+            # module or checkpoint replaced any tensor; these references are never checkpointed.
+            live = params + buffers
+            cache = self._fast_lists
+            if (
+                cache is None
+                or cache[0] != n
+                or len(cache[1]) != len(live)
+                or any(a is not b for a, b in zip(cache[1], live))
+                or len(cache[2]) != len(self.shadow)
+                or any(a is not b for a, b in zip(cache[2], self.shadow))
+            ):
+                cache = (n, live, list(self.shadow), self.shadow[:n], self.shadow[n:], params, buffers)
+                self._fast_lists = cache
+            torch._foreach_lerp_(cache[3], cache[5], 1 - decay)
+            if buffers:
+                torch._foreach_copy_(cache[4], cache[6])
+        else:
+            torch._foreach_lerp_(self.shadow[:n], [p.detach() for p in params], 1 - decay)
+            if buffers:
+                torch._foreach_copy_(self.shadow[n:], [b.detach() for b in buffers])
 
     def _swap_in(self, pl_module: L.LightningModule) -> None:
         params, buffers = self._tensors(pl_module)
@@ -91,6 +116,7 @@ class EMA(Callback):
 
     def load_state_dict(self, state_dict: dict) -> None:
         self.shadow = state_dict["shadow"]
+        self._fast_lists = None
         self.updates = state_dict.get("updates", 1 << 30)  # a checkpoint from before the warm-up has long since passed it
 
     @classmethod

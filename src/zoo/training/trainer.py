@@ -95,7 +95,7 @@ def make_trainer(
     trainer_kwargs.setdefault("benchmark", cfg.benchmark and not cfg.deterministic)
     callbacks = list(callbacks or [])
     if cfg.ema > 0 and not any(isinstance(c, EMA) for c in callbacks):
-        callbacks.append(EMA(cfg.ema))
+        callbacks.append(EMA(cfg.ema, fast=getattr(cfg, "fast_ema", False)))
     callbacks += [ThroughputMonitor(cfg.log_every), ParamStatsMonitor(cfg.log_every)]
 
     if cfg.dev:
