@@ -222,6 +222,70 @@ at the same batch size and seed. Measure time to the same `val/psnr` and inspect
 data loading or logging with `uv run --group dit projects/dit/cli.py bench "${args[@]}" --variants dense --full --num-reads 2`.
 The 128-code example is for reconstruction; use a square token count for the downstream DiT.
 
+### Metal attention on Apple Silicon
+
+Use the `args` array above and start a new run with:
+
+```sh
+uv run --group dit projects/dit/cli.py ae "${args[@]}" --num-reads 2 --attn-impl metal --no-compile --name recurrent-2-metal
+```
+
+`--attn-impl metal` uses `torch.mps.compile_shader` for self-attention and both directions of cross-attention. It compiles once
+per dtype and key length, independently of `torch.compile`. The kernels require 64 channels per head, a multiple of 8 queries,
+64/128/256/384 keys and fp32, bf16 or fp16 inputs. Other shapes and devices use PyTorch SDPA (also the default, `--attn-impl sdpa`).
+No checkpoint weights change. The kernels fuse the two forward products and softmax and implement backward with separate
+query and key/value passes. They save fp32 probabilities for backward, so attention memory still grows quadratically.
+
+Isolated forward + backward, M3 Pro, PyTorch 2.15, bf16, batch 16, two heads of width 64, eager, median of five synchronized
+groups of 20 calls after warmup (ms per call, with the tokenizer's packed input layouts and output reshape):
+
+| Queries × keys | SDPA | Metal |
+| --- | ---: | ---: |
+| 128 × 128 (latents) | 0.875 | 0.259 |
+| 128 × 256 (read) | 1.252 | 0.493 |
+| 256 × 128 (write) | 1.221 | 0.433 |
+| 256 × 256 (patches) | 2.038 | 0.889 |
+| 384 × 384 (joint) | 3.955 | 2.139 |
+
+These timings exclude projections, RoPE, losses and the optimizer. Measure whole-run throughput separately. From `projects/dit/`,
+`uv run --group dit python -m unittest test_mps_attention -v` checks outputs and Q/K/V gradients against CPU fp32 SDPA.
+
+### Faster TiTok training on MPS
+
+For the 256 px, width-128, two-read recipe above, start with:
+
+```sh
+uv run --group dit projects/dit/cli.py ae "${args[@]}" --num-reads 2 --attn-impl metal \
+    --mps-kernels auto --no-compile --name recurrent-2-mps
+```
+
+`--mps-kernels` controls the eager Apple Silicon optimizations independently of attention. Use `--no-compile` on MPS;
+Metal compiles the shaders on first use. The default `off` also applies to old runs. The modes share checkpoint keys,
+and CPU and CUDA keep their existing implementations.
+
+- `auto` uses channels-last decoder features, PyTorch convolutions, fused PixelShuffle + SiLU (including the inverse
+  permutation in backward), packed SwiGLU with separate optimizer parameters, 128-wide RMSNorm with optional residual
+  addition, 64-wide RoPE, cached FSQ bounds and a mixed-layout RGB L1 loss. With batched Muon, 128×128, 128×256 and
+  128×384 matrices and their transposes use a tiled Newton–Schulz iteration that skips the redundant half of symmetric
+  products. Unsupported shapes use PyTorch. BF16 accumulation order can change rounding, including in the optimizer.
+- `fused` also runs the 16-channel decoder's 3×3 convolutions in Metal on aligned inputs. The upsampler writes activated
+  subpixels directly; refinement fuses SiLU or the final RGB residual. Backward uses the activation shader and MPS
+  convolution gradients. Other widths use the `auto` path. The extra fusion was slightly slower here.
+
+M3 Pro, PyTorch 2.15, BF16 autocast, batch 16, synthetic 256×256 inputs with the same weights and nonzero refinement head.
+Median of five synchronized groups of eight evaluations after warmup:
+
+| `--attn-impl` | `--mps-kernels` | Forward + L1 + backward |
+| --- | --- | ---: |
+| sdpa | off | 97.0 ms |
+| metal | off | 89.6 ms |
+| metal | auto | 56.0 ms |
+| metal | fused | 58.9 ms |
+
+This excludes input processing, optimizer, EMA and logging. Separately, the five Newton–Schulz iterations on this model's
+four matrix stacks took 4.3 ms with batched PyTorch and 2.8 ms with Metal. From `projects/dit/`, run
+`uv run --group dit python -m unittest test_mps_kernels -v` for forward, gradient, optimizer math and fallback checks.
+
 ### Training the DiT on our tokenizer
 
 ```sh

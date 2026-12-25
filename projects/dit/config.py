@@ -126,6 +126,8 @@ class AEConfig(RunConfig):
     width: int = 384  # transformer width (a multiple of heads)
     depth: int = 6  # blocks in the encoder and in the decoder
     num_reads: int = 0  # 0 = full joint attention; >0 = this many evenly spaced patch reads into latents, then a cross-attention decoder
+    attn_impl: Literal["sdpa", "metal"] = "sdpa"  # metal = fused MPS attention for 64-wide heads on short sequences, SDPA elsewhere
+    mps_kernels: Literal["off", "auto", "fused"] = "off"  # eager Apple Silicon optimizations in addition to --attn-impl: auto = tuned for M3 Pro, fused = also use Metal 3x3 convolutions; use --no-compile
     heads: int = 6
     mlp_ratio: float = 4.0
     enc_registers: int = 0  # extra learned tokens in the encoder that are read and written by the attention but dropped at the output (ViT registers): scratch space kept out of the latent tokens

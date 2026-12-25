@@ -28,7 +28,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.func import functional_call
 
+import mps_kernels as metal
 from config import AEConfig
+from mps_attention import attention as metal_attention
 from pgn import PGNLoss
 
 from rfid import FeatureStats, Inception, frechet_distance
@@ -237,22 +239,36 @@ def hf_power(recon: torch.Tensor, target: torch.Tensor, cutoff: float = 0.125) -
 class Bottleneck(nn.Module):
     """Tokens (..., C) before the bottleneck -> tokens in [-1, 1]. `fsq` snaps each channel to one of `levels[i]` values."""
 
-    def __init__(self, kind: str, levels: tuple[int, ...]):
+    def __init__(self, kind: str, levels: tuple[int, ...], mps_kernels: str = "off"):
         super().__init__()
         self.kind = kind
+        self.mps_kernels = mps_kernels
         if kind == "fsq":
             lv = torch.tensor(levels)
             self.register_buffer("levels", lv, persistent=False)  # follow from the config, so the state dict stays free of them
             self.register_buffer("half_width", lv // 2, persistent=False)
             self.register_buffer("basis", torch.cumprod(torch.tensor([1, *levels[:-1]]), 0), persistent=False)
+            if mps_kernels != "off":
+                # The FSQ bounds are constant. Avoid dispatching small operations every batch.
+                half, offset, shift = self._bounds()
+                self.register_buffer("bound", half, persistent=False)
+                self.register_buffer("offset", offset, persistent=False)
+                self.register_buffer("shift", shift, persistent=False)
+
+    def _bounds(self):
+        half = (self.levels - 1) * (1 - 1e-3) / 2
+        offset = (self.levels % 2 == 0).float() * 0.5
+        return half, offset, (offset / half).atanh()
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         z = z.float()
         if self.kind == "none":
             return z.tanh()
-        half = (self.levels - 1) * (1 - 1e-3) / 2
-        offset = (self.levels % 2 == 0).float() * 0.5
-        z = (z + (offset / half).atanh()).tanh() * half - offset
+        if metal.enabled(self.mps_kernels, z) and self.bound.dtype == torch.float32:
+            half, offset, shift = self.bound, self.offset, self.shift
+        else:
+            half, offset, shift = self._bounds()
+        z = (z + shift).tanh() * half - offset
         return (z + (z.round() - z).detach()) / self.half_width
 
     def to_indices(self, q: torch.Tensor) -> torch.Tensor:
@@ -260,15 +276,25 @@ class Bottleneck(nn.Module):
         return (digits * self.basis).sum(-1)
 
 
+def add_norm(x: torch.Tensor, layer: nn.Module, branch: torch.Tensor | None = None, fast: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """The residual stream with `branch` added, and its norm (one fused Metal kernel when `fast`)."""
+    if fast:
+        return metal.norm(x, layer, branch)
+    x = x if branch is None else x + branch
+    return x, layer(x)
+
+
 class Block(nn.Module):
     """Pre-norm self- or cross-attention. Only the spatial side of a read/write gets RoPE."""
 
     def __init__(self, dim: int, heads: int, mlp_ratio: float, swiglu: bool = False, rmsnorm: bool = False, moe: MoE | None = None,
-                 cross: Literal["read", "write"] | None = None):
+                 cross: Literal["read", "write"] | None = None, attn_impl: str = "sdpa", mps_kernels: str = "off"):
         super().__init__()
         self.heads = heads
         self.norm1 = make_norm(dim, rmsnorm)
         self.cross = cross
+        self.attn_impl = attn_impl
+        self.mps_kernels = mps_kernels
         if cross:
             self.q = nn.Linear(dim, dim)
             self.kv = nn.Linear(dim, 2 * dim)
@@ -287,20 +313,26 @@ class Block(nn.Module):
     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor] | None = None, stats: list | None = None,
                 memory: torch.Tensor | None = None) -> torch.Tensor:
         b, n, c = x.shape
-        h = self.norm1(x)
+        fast = metal.enabled(self.mps_kernels, x)
+        _, h = add_norm(x, self.norm1, fast=fast)
         if self.cross:
             assert memory is not None
             q = self.q(h).view(b, n, self.heads, c // self.heads).transpose(1, 2)
-            k, v = self.kv(self.memory_norm(memory)).view(b, -1, 2, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
+            _, mem = add_norm(memory, self.memory_norm, fast=fast)
+            k, v = self.kv(mem).view(b, -1, 2, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
         else:
             q, k, v = self.qkv(h).view(b, n, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
         if rope is not None:
+            rotate = metal.rotate if fast and q.dtype == torch.bfloat16 and q.size(-1) == 64 else apply_rope
             if self.cross != "read":
-                q = apply_rope(q, *rope)
+                q = rotate(q, *rope)
             if self.cross != "write":
-                k = apply_rope(k, *rope)
-        x = x + self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, n, c))
-        h = self.norm2(x)
+                k = rotate(k, *rope)
+        attend = metal_attention if self.attn_impl == "metal" else F.scaled_dot_product_attention
+        branch = self.proj(attend(q, k, v).transpose(1, 2).reshape(b, n, c))
+        x, h = add_norm(x, self.norm2, branch, fast)
+        if fast and isinstance(self.mlp, SwiGLU):
+            return x + metal.swiglu(h, self.mlp)
         return x + (self.mlp(h, stats) if isinstance(self.mlp, MoE) else self.mlp(h))
 
 
@@ -333,7 +365,7 @@ class Encoder(nn.Module):
         reads = {i * c.depth // c.num_reads for i in range(c.num_reads)}
         self.blocks = nn.ModuleList(
             Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "encoder", j),
-                  "read" if j in reads else None)
+                  "read" if j in reads else None, c.attn_impl, c.mps_kernels)
             for j in range(c.depth)
         )
         self.cross = bool(c.num_reads)
@@ -395,11 +427,12 @@ class Decoder(nn.Module):
         self.cross = bool(c.num_reads)
         self.blocks = nn.ModuleList(
             Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "decoder", j),
-                  "write" if self.cross and j == c.depth - 2 else None)
+                  "write" if self.cross and j == c.depth - 2 else None, c.attn_impl, c.mps_kernels)
             for j in range(c.depth)
         )
         self.norm = make_norm(c.width, c.rmsnorm)
         self.spatial_width = c.spatial_width
+        self.mps_kernels = c.mps_kernels
         self.out = (
             spatial_head(c.width, c.spatial_width, c.patch_size)
             if c.spatial_width
@@ -433,12 +466,18 @@ class Decoder(nn.Module):
             else:
                 t = block(t, rope if spatial else None, stats)
         patches = self.norm(t[:, : h * w])
+        fast = metal.enabled(self.mps_kernels, patches)
         if self.spatial_width:
-            img = self.out(patches.reshape(len(z), h, w, -1).permute(0, 3, 1, 2))
+            grid = patches.reshape(len(z), h, w, -1).permute(0, 3, 1, 2)
+            img = metal.spatial(grid, self.out, self.mps_kernels) if fast else self.out(grid)
         else:
             rgb = self.out(patches).transpose(1, 2).reshape(len(z), -1, h, w)
             img = F.pixel_shuffle(rgb, self.patch_size)
-        return img if self.refine is None else refined(img, self.refine, self.refine_impl, self.training)
+        if self.refine is None:
+            return img
+        if fast and self.refine_impl == "auto":
+            return metal.refine(img, self.refine, self.mps_kernels)
+        return refined(img, self.refine, self.refine_impl, self.training)
 
 
 class TiTok(nn.Module):
@@ -459,7 +498,7 @@ class TiTok(nn.Module):
                 raise ValueError("--moe-shared, --moe-aux and --moe-expert-mult cannot be negative, and --moe-first-dense must be below --depth")
         self.channels = len(c.levels) if c.quantizer == "fsq" else c.latent_dim
         self.encoder = Encoder(c, self.channels)
-        self.bottleneck = Bottleneck(c.quantizer, tuple(c.levels))
+        self.bottleneck = Bottleneck(c.quantizer, tuple(c.levels), c.mps_kernels)
         self.decoder = Decoder(c, self.channels)
 
     def encode(self, x: torch.Tensor, stats: list | None = None) -> torch.Tensor:
@@ -562,6 +601,8 @@ def build_optimizer(net: nn.Module, c: AEConfig, extra: list[nn.Parameter] = ())
     if not muon:
         return adamw
     muon_cls, impl = muon_class(c.muon_impl)
+    if impl == "batched" and metal.enabled(c.mps_kernels, muon[0]):
+        muon_cls, impl = metal.MetalMuon, "metal"
     matrices = muon_cls(muon, lr=c.muon_lr or c.lr, weight_decay=c.weight_decay, momentum=c.muon_momentum, adjust_lr_fn="match_rms_adamw")
     print(f"Muon ({impl}): {sum(p.numel() for p in muon) / 1e6:.2f}M parameters in {len(muon)} matrices; AdamW: {sum(p.numel() for g in groups for p in g['params']) / 1e6:.2f}M")
     return JointOptimizer([matrices, adamw])
@@ -593,6 +634,8 @@ class LitAE(L.LightningModule):
         if stage != "fit":
             return
         c = self.cfg
+        if c.compile and c.mps_kernels != "off" and self.device.type == "mps":
+            raise ValueError("--mps-kernels auto/fused needs --no-compile on MPS")
         if c.init:  # at fit time only, so loading a checkpoint for evaluation does not need the file it was started from
             state = torch.load(c.init, map_location="cpu", weights_only=False)["state_dict"]
             loaded = {k.removeprefix("net."): v for k, v in state.items() if k.startswith("net.")}
@@ -641,10 +684,14 @@ class LitAE(L.LightningModule):
         routed = bool(c.moe_experts) and c.moe_routing == "token"  # only token routing has a router to balance
         if routed:
             recon, balance, imbalance = self.net(x, moe_stats=True)
+        else:
+            recon = self.net(x)
+        if metal.enabled(c.mps_kernels, recon):
+            l1 = metal.l1(recon, x)  # reads the bf16 output directly
             recon = recon.float()
         else:
-            recon = self.net(x).float()
-        l1 = F.l1_loss(recon, x)
+            recon = recon.float()
+            l1 = F.l1_loss(recon, x)
         loss = c.l1_weight * l1
         logs = {"train/l1": l1}
         if routed:
