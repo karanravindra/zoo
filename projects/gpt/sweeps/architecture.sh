@@ -17,14 +17,14 @@ the baseline. Options may be combined; each cell changes only the listed feature
   --mhc --moe explicitly select high-memory L12 cells
   --large-batch  32768 global tokens, 8-sequence micro-batch (accumulation)
   --large-micro  32768 global tokens, 16-sequence micro-batch (high memory)
-  --out DIR   new output directory (default /tmp/opencode/gpt-architecture)
+  --out DIR   new output directory (default <runs>/gpt/architecture-<time>)
   --help
 Results are separate stdout files; the output directory must not already exist.
 EOF
 }
 
 run=0
-out=/tmp/opencode/gpt-architecture
+out=${ZOO_RUNS_ROOT:-runs}/gpt/architecture-$(date +%Y%m%d-%H%M%S)
 declare -A selected=()
 while (($#)); do
   case "$1" in
@@ -47,7 +47,7 @@ fi
 cell() {
   local name=$1
   shift
-  local -a cmd=(uv run --group gpt projects/gpt/profile_training.py --run "$@")
+  local -a cmd=(uv run --group gpt projects/gpt/cli.py profile --run "$@")
   printf '%q ' "${cmd[@]}"
   printf '> %q\n' "$out/$name.json"
   if ((run)); then

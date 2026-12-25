@@ -8,9 +8,9 @@ from typing import Literal
 from zoo.training import RunConfig
 
 
-@dataclass
+@dataclass(kw_only=True)
 class Config(RunConfig):
-    ckpt: str = ""  # a gpt run's checkpoint, e.g. runs/gpt/<run id>/checkpoints/last.ckpt (its EMA weights are used)
+    ckpt: str  # a gpt run's checkpoint, e.g. runs/gpt/<run id>/checkpoints/last.ckpt (its EMA weights are used)
     use_ema: bool = True  # load the checkpoint's EMA weights rather than the live ones
     n_latents: int = 4096  # CLT features per layer
     k: int = 32  # active features per token per layer (TopK)

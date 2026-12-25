@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { api, type Item } from "@/lib/api"
-import { scoreChips } from "@/lib/format"
+import { predictionChips, scoreChips } from "@/lib/format"
 import { useApp } from "@/store"
 
 /** What is under the cursor: fetched shortly after the pointer settles on a point, shown beside it. */
@@ -29,7 +29,10 @@ export function HoverCard({ id, x, y }: { id: number; x: number; y: number }) {
   const width = 300
   const left = Math.min(Math.max(x + 14, 4), window.innerWidth - width - 4)
   const flip = y > window.innerHeight / 2
-  const chips = scoreChips(item.scores)
+  const chips = [
+    ...predictionChips(item.predictions),
+    ...scoreChips(item.scores),
+  ]
   return (
     <div
       className="pointer-events-none fixed z-50 flex flex-col gap-1.5 rounded-lg border bg-popover p-2.5 text-popover-foreground shadow-lg"
@@ -52,6 +55,7 @@ export function HoverCard({ id, x, y }: { id: number; x: number; y: number }) {
       )}
       <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
         <span className="tabular-nums">#{item.id}</span>
+        {item.source && <span>{item.source}</span>}
         {item.label && <span>{item.label}</span>}
         {item.chars !== null && (
           <span>{item.chars.toLocaleString()} chars</span>

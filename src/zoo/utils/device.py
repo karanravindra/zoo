@@ -56,21 +56,3 @@ def seed_everything(seed: int = 0, deterministic: bool = False) -> None:
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True, warn_only=True)
-
-
-def synchronize(device: torch.device | str | None = None) -> None:
-    """Block until all queued work on the device finishes (useful for timing)."""
-    device = torch.device(device) if device is not None else get_device()
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    elif device.type == "mps":
-        torch.mps.synchronize()
-
-
-def empty_cache(device: torch.device | str | None = None) -> None:
-    """Release cached memory on the device, if applicable."""
-    device = torch.device(device) if device is not None else get_device()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    elif device.type == "mps":
-        torch.mps.empty_cache()

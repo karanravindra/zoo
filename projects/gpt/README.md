@@ -2,15 +2,31 @@
 
 A Llama-style language model (pre-norm RMSNorm, rotary embeddings, SwiGLU, bias-free linears, tied embeddings by default: `--no-tie-embeddings` gives the output projection its own matrix, `--input-proj` adds a dim x dim linear after the embedding lookup),
 pretrained on a mix of token corpora (FineWeb-Edu by default; Wikipedia, code, math, books and chat are the other sources; about 5.9M parameters with the defaults). Each source is stored as token
-shards. SFT starts from a pretrained checkpoint and trains on assistant replies; reader GRPO follows a selected SFT snapshot. OPD is planned. Phase 0, a scaling study on TinyStories and Muon
-runs on FineWeb-Edu, is behind us: its analysis commands, sweeps and write-up are at the git tag `gpt-phase0` (`git show gpt-phase0:projects/gpt/README.md`).
+shards. SFT starts from a pretrained checkpoint and trains on assistant replies; reader GRPO follows a selected SFT snapshot. OPD is planned.
 
 | | |
 | --- | --- |
 | W&B project | `gpt`, groups `pretrain`, `sft` and `grpo` |
 | Data | `<DATA_ROOT>/gpt/{raw,tokenizers,tokens}/`: raw text per source, tokenizer sets, token shards per tokenizer, size and source (see "Data pipeline") |
 | Local run files | `<RUNS_ROOT>/gpt/<run id>/` |
-| Extra dependencies | none |
+| Extra dependencies | the `gpt` group (`uv run --group gpt ...`): `torchao` (float8), `lm-eval` (`eval --harness official`), `wandb-workspaces` (`workspace`) |
+
+## Layout
+
+`cli.py` is the only entry point. The files every stage shares are next to it; the rest is grouped by job.
+
+| Where | What is in it |
+| --- | --- |
+| `cli.py`, `config.py` | the commands, and their flags |
+| `model.py`, `pretrain.py`, `data.py`, `datamodule.py` | the network, the pretraining `LightningModule` and its data |
+| `loading.py`, `nll.py` | a checkpoint as a bare network, and the fused scoring kernels |
+| `prep/` | corpora: download, tokenize, encode, local imports, manifests, config backfills |
+| `posttrain/` | SFT, the reader data and its evaluation, GRPO, chat |
+| `evaluation/` | the eval suite, the lm-eval harness, synthetic sets, HF baselines, diagnostics |
+| `bench/` | the training-step profiler, its sweep and the SWA timings (CSV and JSON only, never W&B) |
+| `tools/` | the W&B saved views |
+| `notes/`, `sweeps/` | write-ups of finished studies, and the shell scripts that launch runs |
+| `tests/` | `cd projects/gpt && uv run pytest -q tests` (kernel tests skip without CUDA) |
 
 ```
 uv run projects/gpt/cli.py download --source wiki        # raw text of one source, enough for 500M tokens at vocab 4096 (fineweb-edu, wiki, code, math, books, chat)
@@ -41,6 +57,14 @@ dominated by the initial weights.
 | `eval` | Scores checkpoints (run directories: their `last.ckpt`, EMA weights) on the evaluation suite below, offline; writes keyed reports in `eval/` and `eval/<task>/<metric>` to the run's W&B summary (full evaluations only). |
 | `synth` | Builds the synthetic evaluation sets from one source's validation split (`--tokenizer`, `--vocab-size`, `--source`, `--n 500` items, `--seed`, `--block-size 2048`, `--show 5` items printed to read, `--out` for another directory): JSONL files and a `manifest.json` with their SHA-256s. No model or hand labels are involved. |
 | `baseline` | Scores a GPT-2-style Hugging Face model (`--model openai-community/gpt2`, from the HF cache) on the text tasks, with the same items and scoring as `eval`, for comparison: `--tasks`, `--limit`, `--limit-tokens`, `--synth` (the synthetic sets' directory), `--out` (`baseline.json`, saved after each task). Skips `val`, `synth_copy` and `synth_loop`, whose data are in our tokenizer or corpus. Accuracies and `bpb` compare across tokenizers; a per-token loss does not. |
+| `diagnostic` | Offline development diagnostics of one checkpoint (see "Offline development diagnostics"). |
+| `import-sources` | Imports audited local JSONL sources, listed in a JSON `--manifest`, as raw corpora with provenance groups. |
+| `context-documents` | Writes the small synthetic prose pilot as JSONL (see "Corpus manifests and new training stages"). |
+| `corpus-build`, `corpus-verify` | Freezes the identity of an encoded corpus, and checks it and its one-pass capacity (same section). |
+| `backfill-pretrain` | Previews, or with `--apply` writes, the missing fields of old pretrain runs' `config.json` (`--run-ids`; keeps a backup). |
+| `profile`, `benchmark` | Synthetic training-step timings on CUDA, one configuration or a sweep over batch sizes (see "Synthetic training-step profiling"). |
+| `swa-perf` | Sliding-window study timings of a run (`--run-id`), written to `perf.json` under `$ROOT/evals/`. |
+| `figures` | Redraws the figures of `notes/scaling-study.md` and prints its tables, from the runs on disk. |
 
 Logged metrics: `train/loss`, `train/tokens_seen` and `train/flops` (cumulative over all devices; `flops` counts
 matmul FLOPs at the full context, see `Config.train_flops_per_token`), `val/loss/<source>` and `val/bpb/<source>` (bits per UTF-8 byte,
@@ -52,24 +76,26 @@ run's config in W&B also has `n_params`, `n_params_body` (outside the embedding)
 Files:
 - `cli.py`: the one entry point; each command is a short function.
 - `config.py`: `Config` (the model, optimization and evaluation fields on top of `zoo.training.RunConfig`), and one config per other command (`DownloadConfig`, `TokenizerConfig`, `EncodeConfig`, `DescribeConfig`, `SampleConfig`, `PrepareEvalsConfig`, `EvalConfig`, `SynthConfig`, `BaselineConfig`).
-- `model.py`: the network and its KV-cache `generate`, shared by every stage.
+- `model.py`: `Block`, `Llama` and its KV-cache `generate`, shared by every stage. It maps the `Config` onto the layers of `zoo.nn` and composes them.
+- `src/zoo/nn/` (for any project): one module per layer, each a plain `nn.Module` with explicit arguments: `norm` (RMSNorm), `rope`, `attention` (multi-head, with the QK norm, output gate and value residual), `mla`, `deltanet`, `mhc`, `ngram` (hashed n-grams and smear), `registers`, `value_embeddings`, `masks` (causal, document and window), `mlp` (SwiGLU) and `moe` (experts and the DeepSeekMoE router).
 - `pretrain.py`: `LitGPT`, the pretraining `LightningModule`.
 - `data.py`: the data locations, special tokens, and `MixWindows` / `mix_plan` (a mix of sources as one dataset).
 - `datamodule.py`: `GPTData`, the `LightningDataModule` (shuffled windows, one validation loader per source). Apart from `data.py` so that commands that do not train never import Lightning.
-- `prepare.py`: `SOURCES` (a new source is one more entry) and the three stages: `download_source`, `train_tokenizers` (with `truncate_bpe`) and `encode_source`.
+- `prep/prepare.py`: `SOURCES` (a new source is one more entry) and the three stages: `download_source`, `train_tokenizers` (with `truncate_bpe`) and `encode_source`.
 - `sweeps/shapes.sh`: pretrains a ladder of sizes at a fixed aspect (`--aspect 64`, width = 64 x layers; 1 to 12 layers, 1.1M to 126M parameters) on `fineweb-edu-5b` at vocabulary 16,384, each for 20 tokens per parameter, with the document mask and a 2,048-token context (`--micro-tokens 16384` keeps the micro-batch at the step's 16,384 tokens: 8 sequences), named `shapes-a64-l<layers>-t20-b2048`, with the peak LR `2e-3 x (256 / width)` (`--lr 2e-3 --lr-width-exp 1.0`). At 20 tokens per parameter, 14 layers is the last size that fits in one pass over the 5.1B tokens (16 would be capped).
 - `sweeps/anneal.sh`: a diagnostic: the `shapes.sh` ladder up to 8 layers again with a cosine LR decay to zero (`--lr-schedule cosine --min-lr-ratio 0`) and everything else equal, named `anneal-a64-l<layers>-t20-b2048` (group `anneal`): constant LR with the EMA against an annealed run of the same tokens. A decaying schedule depends on the planned length, so these runs cannot be continued; the ladder uses `lr.sh`'s trunk and cooldown instead.
 - `sweeps/lr.sh`: the peak-LR bracket at 6 and 8 layers, in trunk-and-cooldown form: the width rule's `--lr` (2e-3 at width 256) times 0.5, 0.7, 1.0 and 1.4, each as a constant-LR trunk to 16 tokens per parameter (`lr-a64-l<layers>-t16-b2048-x<multiplier>-trunk`, which stays extendable by `--resume`) and a branch that resumes its last checkpoint and decays the LR linearly over the last 20% of the steps, to 20 tokens per parameter (`lr-a64-l<layers>-t20-b2048-x<multiplier>`, group `lr`). `LAYER_LIST` and `MULT_LIST` pick the cells (default `"6 8"` and `"0.5 0.7 1.0 1.4"`), `FP8=tensorwise` runs them in float8 (the names end in `-fp8`, to set against the bf16 cell of the same name), `SEED=n` sets the seed (names end in `-s<n>` unless it is 0), `TPP=n` the budget in tokens per parameter (default 20; the trunk gets 0.8 of it), `GROUP` the W&B group and name prefix (default `lr`), `DRY=1` prints the commands.
 - `sweeps/tpp.sh`: how long to train a size: `lr.sh` cells (trunk and 20% cooldown, x0.7 of the width rule's LR) at 5, 10, 20 and 40 tokens per parameter for 4 and 6 layers, named `tpp-a64-l<layers>-t<tokens per parameter>-b2048-x0.7` in group `tpp`; the 6-layer, 20-token cell is the bracket's x0.7 cell. `DRY=1` prints the commands.
 - `sweeps/moe.sh`: does a mixture of experts change the scaling rate? `lr.sh` cells (a constant-LR trunk and a 20% cooldown branch) of DeepSeekMoE models at the dense ladder's active size: `--moe-top-k 3 --moe-shared 1 --moe-expert-mult 0.25`, so 1 + 3 experts of a quarter size are one dense MLP wide and the active parameters and FLOPs per token equal the dense model's within 0.5%. The runs take the dense model's steps (`--max-steps`, not `--tokens-per-param`, which counts the router's parameters too), so tokens and data order match, and are named `moe-a64-l<layers>-e<experts>k3s1-t<16 or 20>-b2048-x<multiplier>[-aux<weight>][-trunk]` in group `moe`. `CELLS` picks the cells as `layers:experts:LR multiplier:aux weight` (default: 4, 6 and 8 layers at 32 experts, then at 6 layers the LR x0.5 and x1.0, 8, 16 and 64 experts, and the balance-loss weight 0.01); `TPP`, `GROUP` and `SEED` as in `lr.sh`; `DRY=1` prints the commands. The W&B view `MoE vs dense` compares these runs with the dense ladder.
 - `sweeps/common.sh`: what the sweep scripts share. `evaluate NAME` scores the finished run of that name on the quick evaluation suite (`cli.py eval --quick`, about a minute, saved in `<run>/eval/` and not logged to W&B), so every model of a sweep, the trunk and the branch of each `lr.sh` cell included, is evaluated by default: `EVAL=full` scores the full suite instead (logged to W&B), `EVAL=off` skips it. `run_dir NAME` is the newest run folder of a name.
-- `src/zoo/gmm.py` (shared with `projects/dit`): the Triton kernels behind `--moe-impl triton` (`auto` on CUDA with bf16): a grouped GEMM and the fused routed MLP of a layer (gather, SwiGLU experts, weighted combine) with their backward passes, as custom ops. Imported only by a model with experts.
-- `evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
-- `workspace.py`: the W&B saved views behind `workspace` (built with `wandb-workspaces`, in the `gpt` uv group).
-- `notes/`: write-ups of finished studies, kept short (tables and figures over prose). `scaling-study.md` is the dense scaling ladder and the MoE comparison; `figures.py` redraws its PNGs into `notes/assets/` and prints its tables from the runs on disk (CPU only: `uv run --group gpt projects/gpt/notes/figures.py`). The run names in it belong to that study.
-- `loading.py`: `load_scoring_model`, a checkpoint (its EMA weights) as a bare network on the GPU, without Lightning: the file is memory-mapped and the weights are copied straight into a network built on the device. Importing `cli`, `evals`, `loading` or `nll` loads none of Lightning, torchvision or `torch._dynamo` (a test checks it): a cold `eval` of one model starts in about a second and a half.
-- `nll.py`: the fused scoring kernels: `nll_hits` (one kernel multiplies tiles of the bf16 classifier by the hidden states and folds each tile of logits into a running softmax, so the logits are never written; `nll_hits_unfused` is the plain matmul plus a pass over its logits), `fuse_norms` (each RMSNorm as one Triton pass, the residual adds folded into the norms after them, and each dense SwiGLU's gate and up projections as one dual-GEMM kernel with `silu * up` as its epilogue, so the two intermediates are never written) and `fused_rope` (the rotary embedding, scoring only).
-- `harness.py`: EleutherAI's lm-evaluation-harness on our model, for `eval --harness official`: `ScorerLM` is `evals.Scorer` behind the harness's `LM` interface (log-likelihood requests only), and `run_official` runs the tasks both suites have and returns results shaped like ours. `lm_eval` is the `gpt` dependency group (`uv run --group gpt ...`).
+- `src/zoo/kernels/rmsnorm.py`: an experimental fp32 training RMSNorm in Triton, installed by `profile --fast-norm`.
+- `src/zoo/kernels/gmm.py` (shared with `projects/dit`): the Triton kernels behind `--moe-impl triton` (`auto` on CUDA with bf16): a grouped GEMM and the fused routed MLP of a layer (gather, SwiGLU experts, weighted combine) with their backward passes, as custom ops. Imported only by a model with experts.
+- `evaluation/evals.py`: the evaluation suite behind `prepare-evals` and `eval` (the `Scorer` over a checkpoint, one function per task).
+- `tools/workspace.py`: the W&B saved views behind `workspace` (built with `wandb-workspaces`, in the `gpt` uv group).
+- `notes/`: write-ups of finished studies, kept short (tables and figures over prose). `scaling-study.md` is the dense scaling ladder and the MoE comparison; `figures.py` redraws its PNGs into `notes/assets/` and prints its tables from the runs on disk (CPU only: `uv run --group gpt projects/gpt/cli.py figures`). The run names in it belong to that study.
+- `loading.py`: `load_scoring_model`, a checkpoint (its EMA weights) as a bare network on the GPU, without Lightning: the file is memory-mapped and the weights are copied straight into a network built on the device. Importing `cli`, `evaluation.evals`, `loading` or `nll` loads none of Lightning, torchvision or `torch._dynamo` (a test checks it): a cold `eval` of one model starts in about a second and a half.
+- `nll.py`: the fused scoring kernels: `nll_hits` (one kernel multiplies tiles of the bf16 classifier by the hidden states and folds each tile of logits into a running softmax, so the logits are never written; `nll_hits_unfused` is the plain matmul plus a pass over its logits), `fuse_norms` (each RMSNorm as one Triton pass, the residual adds folded into the norms after them, and each dense SwiGLU's gate and up projections as one dual-GEMM kernel with `silu * up` as its epilogue, so the two intermediates are never written) and `fused_rope` (the rotary embedding, scoring only). `fuse_norms` leaves a network alone when it uses an architecture option that `config.VARIANTS` does not mark `fused_scoring`.
+- `evaluation/harness.py`: EleutherAI's lm-evaluation-harness on our model, for `eval --harness official`: `ScorerLM` is `evaluation.evals.Scorer` behind the harness's `LM` interface (log-likelihood requests only), and `run_official` runs the tasks both suites have and returns results shaped like ours. `lm_eval` is the `gpt` dependency group (`uv run --group gpt ...`).
 
 Notes:
 - **Shards.** Text goes to temporary shards of `--shard-mb` MB and tokens to `--shard-tokens` tokens per `.npy`
@@ -114,6 +140,7 @@ Notes:
   alternating token-conditioned per-head V embeddings (MHA only, without registers or delta-net layers).
   These are experimental model changes;
   compare them separately and do not assume a throughput or quality improvement.
+- **Adding an architecture option.** Write the layer as a module of `src/zoo/nn/` with explicit arguments, add its fields to `Config`, build it in `model.py`, and register it in `config.VARIANTS` (its fields, when it is on, whether the fused scoring handles it, and what the FLOP count omits). The resume and midtrain checks, `fuse_norms` and the FLOPs note read that table. `tests/test_options.py` then wants an example of it, and checks that `projects/interp` refuses its checkpoints.
 - **Fused AdamW.** `--optimizer fused_adamw` selects PyTorch's fused update for single-GPU CUDA pretraining with `--precision bf16-mixed`. There is no loss scaling in this mode. The module applies the same global gradient norm clip after accumulation, before the update. Standard `adamw` remains the default. Fused and ordinary updates may differ numerically; start a fresh run and keep the same optimizer on resume.
 - **Muon.** `--optimizer muon` trains the 2D matrices inside the blocks (except a mixture of experts' routers) with Muon at `--muon-lr` (AdamW units, torch's `match_rms_adamw`;
   0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`.
@@ -129,7 +156,7 @@ Notes:
     the shared experts and the `--moe-top-k` routed ones, not all `N`. To compare with a dense model at equal active FLOPs, give the dense one `--ff-mult` of about `(moe-shared + moe-top-k) x moe-expert-mult x 8/3`.
   - *Logged.* `train/moe_balance` (the balance term averaged over the MoE layers: 1 = every expert gets its share, up to `moe-experts / moe-top-k` when a few take everything) and `train/moe_imbalance`
     ((busiest expert's load - mean) / mean, per micro-batch, averaged over the layers; 0 = even). Watch the second: a router that collapses shows it long before the loss does.
-  - *Dispatch.* `--moe-impl auto` runs the routed experts as `zoo.gmm`'s Triton kernels on CUDA with bf16 (`triton` forces it; bf16 or fp16): the whole routed MLP of a layer, fused. The (token, k) slots are sorted by expert and the experts' rows
+  - *Dispatch.* `--moe-impl auto` runs the routed experts as `zoo.kernels.gmm`'s Triton kernels on CUDA with bf16 (`triton` forces it; bf16 or fp16): the whole routed MLP of a layer, fused. The (token, k) slots are sorted by expert and the experts' rows
     are gathered while the first matmul loads them (no copy of the tokens per expert), where one kernel computes the gate and up projections on the same tile and `silu(g) * u` as its epilogue; the down projection is a grouped GEMM on the rows as
     they are (no padding, no token dropped); and one gather kernel weights and sums each token's `top_k` rows. The backward pass is the same shape: the down projection's input gradient gathers the output's gradient rows as it loads them (scaled by the routing weight afterwards), with the silu backward as its epilogue and the routing
     weight's gradient from the same accumulator, so the combine's backward is never written out and the down projection's output is not kept; the tokens' gradient is a gather-sum over each token's slots (not a scatter-add). The group offsets stay on the device, a program finds its expert by scanning them, and the grid is an upper bound
@@ -139,7 +166,7 @@ Notes:
     no CUDA graph (a `RuntimeError` in the first forward); a MoE model with `grouped` or `loop` compiles without CUDA graphs. At L6, 32,768 tokens a step, 32 experts (top 3, 1 shared), on the 5070 Ti, a training step took 91.5 ms with `grouped`,
     78.2 with a Triton grouped GEMM alone, 72.3 with the first fused kernels and 68.9 with the final ones (a synthetic-token benchmark of the compiled step, which reproduces the real runs' speeds within 7%); dense is 62.4. The last 3.4 ms came from the launch
     order of the tiles (the activations are larger than L2, so the column tiles of a row tile run together and read them once, which made the GEMMs 1.2-1.5x faster), the gathering backward above and returning the routed output in the compute dtype (the caller rounds to it anyway,
-    and it halves the gradient the backward gathers). The tile of each kernel and its launch order (`zoo.gmm.TILES`) were swept on routing skewed like a trained model's (the busiest expert at about twice the mean load), where the best tiles are smaller than on uniform routing.
+    and it halves the gradient the backward gathers). The tile of each kernel and its launch order (`zoo.kernels.gmm.TILES`) were swept on routing skewed like a trained model's (the busiest expert at about twice the mean load), where the best tiles are smaller than on uniform routing.
     The kernels reach 84-90 TFLOP/s on the expert shapes, the card's practical peak being 98. A fused kernel rounds differently from the unfused `loop`/`grouped` ops, so a token whose top-k routing scores nearly tie can pick different experts (about 0.1% of tokens in a randomly initialised
     model, whose router is near uniform; the loop and `grouped` each differ from an all-fp32 model on about 0.5%, the fused kernels on 0.46%); compare implementations on a trained checkpoint or a seeded tiny model, not on gradients of a random one.
   - *Optimizer.* The routed experts are stacked 3D tensors and torch's Muon takes 2D matrices only, so with `--optimizer muon` they, and the routers, train with AdamW at `--lr` (weight-decayed, like the embedding);
@@ -172,13 +199,13 @@ study branches, not evidence of an improvement.
 
 ### Synthetic training-step profiling
 
-`profile_training.py` is an opt-in CUDA-only synthetic benchmark, not an end-to-end training run. For example:
+`cli.py profile` (`bench/profile_training.py`) is an opt-in CUDA-only synthetic benchmark, not an end-to-end training run. For example:
 
 ```bash
-uv run --group gpt projects/gpt/profile_training.py --run
-uv run --group gpt projects/gpt/profile_training.py --run --model.fast-doc-mask --model.fast-ema --trace-steps 3 --trace-path /tmp/opencode/gpt-trace.json
-uv run --group gpt projects/gpt/profile_training.py --run --fast-norm
-uv run --group gpt projects/gpt/profile_training.py --run --model.no-compile
+uv run --group gpt projects/gpt/cli.py profile --run
+uv run --group gpt projects/gpt/cli.py profile --run --model.fast-doc-mask --model.fast-ema --trace-steps 3 --trace-path runs/gpt/trace.json
+uv run --group gpt projects/gpt/cli.py profile --run --fast-norm
+uv run --group gpt projects/gpt/cli.py profile --run --model.no-compile
 ```
 
 The default model uses 12 layers, context 2048, document masking and tensorwise FP8; use `--model.*` flags
@@ -195,8 +222,8 @@ network control.
 For a serial batch sweep, use a fresh output directory. Omit `--run` to print the commands.
 
 ```bash
-uv run --no-sync --group gpt projects/gpt/benchmark_training.py --run --batches 8 12 16 20 32 --ablations --telemetry --output runs/gpt/l12-profile
-uv run --no-sync --group gpt projects/gpt/profile_training.py --run --model.loss cce --steps-per-window 6 --trace-steps 2 --trace-path runs/gpt/l12-trace.json
+uv run --no-sync --group gpt projects/gpt/cli.py benchmark --run --batches 8 12 16 20 32 --ablations --telemetry --output runs/gpt/l12-profile
+uv run --no-sync --group gpt projects/gpt/cli.py profile --run --model.loss cce --steps-per-window 6 --trace-steps 2 --trace-path runs/gpt/l12-trace.json
 ```
 
 Each case starts a new process, including after CUDA OOM. `report.jsonl` records status, measured
@@ -263,11 +290,11 @@ and target-workload measurements support a change.
 
 ```bash
 bash projects/gpt/sweeps/architecture.sh --fast-norm --fast-doc-mask --fast-ema --fast-combined
-bash projects/gpt/sweeps/architecture.sh --run --kernels --out /tmp/opencode/gpt-kernels-1
+bash projects/gpt/sweeps/architecture.sh --run --kernels --out runs/gpt/kernels
 bash projects/gpt/sweeps/architecture.sh --all
-bash projects/gpt/sweeps/architecture.sh --run --mla --local --out /tmp/opencode/gpt-architecture-1
-bash projects/gpt/sweeps/architecture.sh --run --value-embeddings --out /tmp/opencode/gpt-value-embeddings-1
-bash projects/gpt/sweeps/architecture.sh --run --large-batch --large-micro --out /tmp/opencode/gpt-large-batch-1
+bash projects/gpt/sweeps/architecture.sh --run --mla --local --out runs/gpt/architecture
+bash projects/gpt/sweeps/architecture.sh --run --value-embeddings --out runs/gpt/value-embeddings
+bash projects/gpt/sweeps/architecture.sh --run --large-batch --large-micro --out runs/gpt/large-batch
 ```
 
 Use `--help` for individual cells; each selection includes the MHA baseline. `--kernels` selects
@@ -291,7 +318,7 @@ training run or a substitute for corpus-based evaluation.
 
 ### Corpus manifests and new training stages
 
-`corpus_manifest.py` freezes the encoded artifacts and checks conservative one-pass mixture capacity.
+`prep/corpus_manifest.py` (`cli.py corpus-build` and `corpus-verify`) freezes the encoded artifacts and checks conservative one-pass mixture capacity.
 Its JSON spec has `target_tokens` (default 50 billion) and `sources`, mapping each source name to
 `root`, `revision`, `license` and `category`. Each source root needs `tokenizer.json` and `train` and
 `validation` splits with `meta.json`, token shards and a nonempty `groups.json` list of unique,
@@ -304,8 +331,8 @@ Example spec shape (use the actual encoded corpus root and provenance):
 ```
 
 ```bash
-uv run projects/gpt/corpus_manifest.py build --spec <spec.json> --out <new-manifest.json>
-uv run projects/gpt/corpus_manifest.py verify --manifest <manifest.json> --spec <spec.json> --mix fineweb-edu=1 --vocab-size 16384 --block-size 2048 --global-batch 16384 --max-steps 100
+uv run projects/gpt/cli.py corpus-build --spec <spec.json> --out <new-manifest.json>
+uv run projects/gpt/cli.py corpus-verify --manifest <manifest.json> --spec <spec.json> --mix fineweb-edu=1 --vocab-size 16384 --block-size 2048 --global-batch 16384 --max-steps 100
 ```
 
 Build refuses to overwrite a manifest. Verification hashes the tokenizer, metadata, group declarations
@@ -323,15 +350,14 @@ optimizer, scheduler, EMA, progress and data order start fresh. The manifest pre
 and child tokenizer identity and declared stage separation. This differs from `--resume`, which restores
 training state and continues the same data order; a manifest's digest is saved and checked on resume.
 
-The preparation CLI is also directly available as `uv run --group gpt projects/gpt/prepare.py --help`;
-it parses its local `ImportSources` command, separate from `cli.py`. FineWeb-Edu's `sample-100BT`
+`cli.py import-sources --manifest <sources.json>` imports audited local sources (`--help` lists its flags). FineWeb-Edu's `sample-100BT`
 contains the `sample-10BT` config used by `fineweb-edu` and `fineweb-edu-5b`; do not mix these nested sources.
-The existing source preparation CLI includes `download --source fineweb-edu-100bt` as well as
-`fineweb-edu-5b`, `fineweb-edu`, `wiki`, `code`, `math`, `books` and `chat`; `tokenizer` and `encode`
+`download` fetches `fineweb-edu-5b`, `fineweb-edu`, `wiki`, `code`, `math`, `books` and `chat` (it refuses `fineweb-edu-100bt`,
+whose revision it cannot pin: import that one from local files); `tokenizer` and `encode`
 then prepare tokenizer sets and shards as described above. These commands may download or write substantial data.
 Standard Hugging Face downloads do not provide provenance `groups.json`; encode only copies declarations
 when a suitable source builder has supplied them.
-Separately, `context_documents.py --output <new.jsonl> --count 24 --seed 0` is an optional local synthetic
+Separately, `cli.py context-documents --output <new.jsonl> --count 24 --seed 0` is an optional local synthetic
 prose pilot: at most 48 short documents across three families and two patterns per family, with provenance.
 It never overwrites its output and is deliberately repetitive, not a large-run corpus generator or an
 integrated source-preparation pipeline.
@@ -545,7 +571,7 @@ It saves `grounded_chat_eval.json`; the exact accuracy excludes the rewrites, wh
 
 ## W&B workspaces
 
-`uv run --group gpt projects/gpt/cli.py workspace` builds the project's saved views on W&B. `workspace.py` is their source: change it and run the command again, which rebuilds each view in place at its URL
+`uv run --group gpt projects/gpt/cli.py workspace` builds the project's saved views on W&B. `tools/workspace.py` is their source: change it and run the command again, which rebuilds each view in place at its URL
 (the URLs are kept in `<runs>/gpt/workspaces.json`; `--new` makes fresh views, `--views evals lr` picks some, `--dry-run` prints them without touching W&B). A hand edit in the UI is overwritten by the next run.
 The pretraining views show only the 2,048-token-block runs, so the older 256-token study stays out of the way.
 
@@ -557,7 +583,7 @@ The pretraining views show only the 2,048-token-block runs, so the older 256-tok
 - **SFT**: assistant train and validation loss, reader content and turn-ending validation losses, gradient clipping fraction and fixed instruction eval scores for group `sft`. Legacy loss is token-weighted; reader-v1 loss is per conversation.
 - **GRPO**: group `grpo` learning loss, KL, mixed-group rate, search and learning group counts and timing. `train/reward` covers accepted mixed groups only; `train/reward_all` covers all sampled groups. One on-policy update per batch leaves policy-ratio clipping inactive, while gradient norm clipping remains active; the default 80-group cap aborts an update if search finds too few mixed groups.
 
-**Keep the views up to date.** They read names and values that this project changes, so a change to any of these also edits `workspace.py` (in the same commit) and is followed by `cli.py workspace`:
+**Keep the views up to date.** They read names and values that this project changes, so a change to any of these also edits `tools/workspace.py` (in the same commit) and is followed by `cli.py workspace`:
 a metric name that is logged (`train/…`, `val/…`, `perf/…`, `stats/…`, `eval/…`) or an evaluation task; a sweep's group or name scheme; a new stage (sft, dpo, grpo) or sweep, which gets its own view; and the values the filters
 hard-code: the 2,048 block, the 20 tokens per parameter of the Evals and LR views, the working LR band of the Token budget view (x0.7, 0.00135 to 0.00145; the L=10 and L=12 runs at x0.65 sit outside it), the MoE view's `tokens_per_param` 0 (MoE runs are launched with `--max-steps`, so their config has no budget) and 20, its `cooldown >= 1` (the branches, not the trunks) and the group names.
 New runs of the same kind appear by themselves: a filter selects runs, so nothing is edited for them.

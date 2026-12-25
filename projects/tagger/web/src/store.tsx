@@ -59,7 +59,7 @@ interface Store {
   tags: TagCount[]
   setTags: (tags: TagCount[]) => void // after any change to the tags: also refreshes what Undo would do
   undoNext: string | null // what Undo would take back ("Tagged 656 items species:lion"), null if nothing
-  // Layouts: 2-D fits of some items, kept as tabs. The page keeps them (a reload loses them).
+  // Layouts: 2-D fits (or tours) of some items, kept as tabs. The page keeps them (a reload loses them).
   layouts: Layout[]
   zoom: ZoomData | null // the shown layout's data
   activeLayout: string | null
@@ -99,7 +99,7 @@ const isProjection = (v: unknown) => {
   return (
     !!p &&
     typeof p === "object" &&
-    (p.method === "umap" || p.method === "pca") &&
+    (p.method === "umap" || p.method === "pca" || p.method === "tour") &&
     typeof p.model === "string" &&
     typeof p.nNeighbors === "number" &&
     typeof p.minDist === "number" &&

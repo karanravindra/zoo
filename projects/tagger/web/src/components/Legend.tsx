@@ -1,10 +1,11 @@
 import { fmtNumber } from "@/lib/format"
 import { useIsDark } from "@/hooks/useIsDark"
+import { combine } from "@/lib/geometry"
 import { ramp } from "@/lib/palette"
 import { cn } from "@/lib/utils"
 import { useApp } from "@/store"
 
-/** The colors of the plot. A category's entry selects its items when clicked. */
+/** The colors of the plot. A category's entry selects its items when clicked (Shift adds them, Alt takes them away). */
 export function Legend({ className }: { className?: string }) {
   const { column, encoded, colorKey, selection, setSelection } = useApp()
   const dark = useIsDark()
@@ -32,10 +33,11 @@ export function Legend({ className }: { className?: string }) {
     )
   }
 
-  const select = (index: number) => {
+  const select = (index: number, e: React.MouseEvent) => {
     const ids: number[] = []
     column.codes.forEach((c, i) => c === index && ids.push(i))
-    setSelection(ids)
+    const mode = e.shiftKey ? "add" : e.altKey ? "subtract" : "replace"
+    setSelection(combine(selection, ids, mode))
   }
   const selected = new Set(
     selection.length ? selection.map((i) => column.codes[i]) : []
@@ -52,7 +54,7 @@ export function Legend({ className }: { className?: string }) {
         <button
           key={l.index}
           type="button"
-          onClick={() => select(l.index)}
+          onClick={(e) => select(l.index, e)}
           className={cn(
             "flex items-center gap-2 rounded-md px-1 py-0.5 text-left hover:bg-muted",
             selected.size > 0 && !selected.has(l.index) && "opacity-50"

@@ -19,12 +19,14 @@ import torch
 from data import FixedWindows, corpus_dir
 from module import LitCLT
 
+from zoo.utils.device import get_device
+
 
 @dataclass
 class FeaturesConfig:
     """Dump what every feature of a trained CLT responds to (inference only; reads held-out validation windows)."""
 
-    ckpt: str = ""  # a clt run's checkpoint, e.g. runs/interp/<run id>/checkpoints/<best>.ckpt (run from the repo root)
+    ckpt: str  # a clt run's checkpoint, e.g. runs/interp/<run id>/checkpoints/<best>.ckpt (run from the repo root)
     windows: int = 2000  # held-out windows to scan (block_size tokens each)
     batch_size: int = 32  # windows per forward pass
     layers: tuple[int, ...] = ()  # layers to dump (default: all)
@@ -34,14 +36,8 @@ class FeaturesConfig:
     out: str = ""  # output directory (default: <run dir>/features)
 
 
-def pick_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-
-
 def run(cfg: FeaturesConfig) -> None:
-    dev = pick_device()
+    dev = get_device()
     module = LitCLT.load_from_checkpoint(cfg.ckpt, map_location="cpu").to(dev).eval()
     module.lm.to(dev)
     clt, lm = module.clt, module.lm

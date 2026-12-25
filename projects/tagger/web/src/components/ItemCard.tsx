@@ -1,7 +1,7 @@
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import { api, type Item } from "@/lib/api"
-import { scoreChips } from "@/lib/format"
+import { predictionChips, scoreChips } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useApp } from "@/store"
 
@@ -22,7 +22,10 @@ export function ItemCard({
   className?: string
 }) {
   const { name, meta } = useApp()
-  const chips = scoreChips(item.scores)
+  const chips = [
+    ...predictionChips(item.predictions),
+    ...scoreChips(item.scores),
+  ]
   const isImage = meta?.modality === "image"
   return (
     <div

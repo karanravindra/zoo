@@ -38,3 +38,13 @@ export function scoreChips(
       return { key: k, text: `${questionOf(k)} ${value}` }
     })
 }
+
+/** What the probes say of an item as short chips: `species: lion 0.93`. */
+export function predictionChips(
+  predictions: Record<string, { label: string; conf: number }>
+): { key: string; text: string }[] {
+  return Object.entries(predictions).map(([task, p]) => ({
+    key: `prediction:${task}`,
+    text: `${task}: ${p.label} ${p.conf.toFixed(2)}`,
+  }))
+}

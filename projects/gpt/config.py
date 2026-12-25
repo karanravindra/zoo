@@ -1,7 +1,11 @@
-"""GPT settings: the project's fields on top of the shared `RunConfig` (precision, W&B, ...), one config per command."""
+"""GPT settings: the project's fields on top of the shared `RunConfig` (precision, W&B, ...), one config per command.
+
+`VARIANTS` is the one list of the architecture options: what a resumed or midtraining run must share with its checkpoint,
+what the fused scoring handles and what the FLOP count leaves out are all read from it."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
@@ -78,7 +82,7 @@ class Config(RunConfig):
     moe_expert_mult: float = 0.25  # an expert's hidden size as a fraction of the dense MLP's (the paper's 1/m)
     moe_first_dense: int = 1  # leading layers that keep a dense MLP (the paper's load balance converges slowest there)
     moe_aux: float = 0.001  # expert balance-loss weight, added to the training loss only; 0 = none, the router may collapse
-    moe_impl: Literal["auto", "triton", "grouped", "loop"] = "auto"  # triton = the Triton grouped GEMM of zoo.gmm (CUDA, bf16 or fp16; no host sync, so CUDA graphs work), grouped = torch's grouped_mm (CUDA, bf16), loop = a matmul per expert (any device, slow); auto = triton on CUDA with bf16, else loop
+    moe_impl: Literal["auto", "triton", "grouped", "loop"] = "auto"  # triton = the Triton grouped GEMM of zoo.kernels.gmm (CUDA, bf16 or fp16; no host sync, so CUDA graphs work), grouped = torch's grouped_mm (CUDA, bf16), loop = a matmul per expert (any device, slow); auto = triton on CUDA with bf16, else loop
     # optimization (steps, not epochs: a pretraining run is usually less than one pass over the corpus)
     epochs: int = -1  # no epoch limit, `max_steps` ends the run
     max_steps: int = 5000  # optimizer steps (set from max_flops or tokens_per_param when one is)
@@ -242,17 +246,17 @@ class Config(RunConfig):
         n_delta = len(self.delta_layers)
         extra = 0
         if n_delta:
-            from deltanet import param_count
-            extra += n_delta * (param_count(self) - self.attn_params)
+            from zoo.nn.deltanet import param_count
+            extra += n_delta * (param_count(d, self.n_heads) - self.attn_params)
         if self.mhc_streams:
-            from mhc import param_count
-            extra += 2 * self.n_layers * param_count(self)
+            from zoo.nn.mhc import param_count
+            extra += 2 * self.n_layers * param_count(d, self.mhc_streams)
         if self.ngram_order or self.smear:
-            from ngram import param_count
-            extra += param_count(self)
+            from zoo.nn.ngram import param_count
+            extra += param_count(d, self.ngram_order, self.ngram_buckets, self.smear)
         if self.value_embeddings:
-            from value_embeddings import param_count
-            extra += param_count(self)
+            from zoo.nn.value_embeddings import param_count
+            extra += param_count(d, self.n_layers, self.n_heads, self.vocab_size)
         extra += self.register_count * d
         extra += (self.n_layers - 1) * self.n_heads if self.value_residual else 0
         return self.n_layers * (self.attn_params + 2 * d) + (self.n_layers - n_moe) * dense_mlp + n_moe * moe_mlp + d + (d * d if self.input_proj else 0) + extra
@@ -297,8 +301,8 @@ class Config(RunConfig):
         value-residual and value-embedding operations are omitted. This is an approximation, not a measured FLOP count."""
         d, t = self.dim, self.block_size
         if self.register_count:
-            from registers import expanded_length
-            t = expanded_length(self, t)
+            from zoo.nn.registers import expanded_length
+            t = expanded_length(t, self.register_count, self.register_every)
         delta = self.delta_layers
         n_local, n_moe = len(self.window_layers - delta), len(self.moe_layers)
         attn = lambda span: 2 * self.attn_params + 4 * span * d  # projections; QK^T and weighted sum  # noqa: E731
@@ -307,8 +311,8 @@ class Config(RunConfig):
         local_span = min(self.window + (self.register_count if self.persistent_prefix else 0), t)
         block_forward = (self.n_layers - n_local - len(delta)) * attn(t) + n_local * attn(local_span) + (self.n_layers - n_moe) * mlp + n_moe * moe
         if delta:
-            from deltanet import param_count
-            block_forward += len(delta) * 2 * param_count(self)
+            from zoo.nn.deltanet import param_count
+            block_forward += len(delta) * 2 * param_count(d, self.n_heads)
         forward = block_forward * t / self.block_size + 2 * self.vocab_size * d + (2 * d * d if self.input_proj else 0)
         return 3 * forward
 
@@ -345,6 +349,50 @@ class Config(RunConfig):
         while steps and self.max_steps - steps[-1] < self.val_every:  # no second validation within val_every steps of the last
             steps.pop()
         return steps + [self.max_steps]
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One optional part of the architecture, as the code around the network needs to know it."""
+
+    fields: tuple[str, ...]  # the config fields that turn it on and size it: a resumed run and a midtraining stage must keep them
+    enabled: Callable[[Config], bool]  # whether a config uses it
+    fused_scoring: bool = False  # `nll.fuse_norms`, which replaces the blocks' forward passes, handles a network that has it
+    flops_omitted: str = ""  # what `Config.train_flops_per_token` leaves out of it
+
+
+BASE_ARCH_FIELDS = ("vocab_size", "eot_id", "dim", "n_layers", "head_dim", "block_size", "multiple_of", "ff_mult", "rope_theta", "norm_eps")  # what every model has
+
+VARIANTS: dict[str, Variant] = {
+    "untied": Variant(("tie_embeddings",), lambda c: not c.tie_embeddings, fused_scoring=True),
+    "untie_step": Variant(("untie_step",), lambda c: bool(c.untie_step), fused_scoring=True),
+    "input_proj": Variant(("input_proj",), lambda c: c.input_proj, fused_scoring=True),
+    "doc_mask": Variant(("doc_mask", "fast_doc_mask"), lambda c: c.doc_mask, fused_scoring=True),
+    "window": Variant(("global_layers", "window"), lambda c: bool(c.window_layers), fused_scoring=True),
+    "mla": Variant(("attention", "kv_rank", "rope_dim"), lambda c: c.attention == "mla", fused_scoring=True),
+    "attn_gate": Variant(("attn_gate",), lambda c: c.attn_gate, fused_scoring=True),
+    "qk_norm": Variant(("qk_norm",), lambda c: c.qk_norm, fused_scoring=True),
+    "moe": Variant(("moe_experts", "moe_top_k", "moe_shared", "moe_expert_mult", "moe_first_dense"), lambda c: bool(c.moe_experts), fused_scoring=True),
+    "deltanet": Variant(("delta_net_layers",), lambda c: bool(c.delta_layers), flops_omitted="DeltaNet recurrence"),
+    "mhc": Variant(("mhc_streams", "mhc_iters"), lambda c: bool(c.mhc_streams), flops_omitted="mHC"),
+    "registers": Variant(("register_count", "register_every", "persistent_prefix"), lambda c: bool(c.register_count)),
+    "ngram": Variant(("ngram_order", "ngram_buckets"), lambda c: bool(c.ngram_order), flops_omitted="n-gram"),
+    "smear": Variant(("smear",), lambda c: c.smear, flops_omitted="smear"),
+    "value_residual": Variant(("value_residual",), lambda c: c.value_residual, flops_omitted="value-residual"),
+    "value_embeddings": Variant(("value_embeddings",), lambda c: c.value_embeddings, flops_omitted="value-embedding"),
+}
+
+ARCH_FIELDS: tuple[str, ...] = (*BASE_ARCH_FIELDS, *(f for v in VARIANTS.values() for f in v.fields))  # everything that decides what the network computes
+
+
+def active_variants(cfg: Config) -> dict[str, Variant]:
+    return {name: v for name, v in VARIANTS.items() if v.enabled(cfg)}
+
+
+def flops_note(cfg: Config) -> str:
+    """A warning naming what `train_flops_per_token` leaves out of this model, or "" when nothing is."""
+    omitted = [v.flops_omitted for v in active_variants(cfg).values() if v.flops_omitted]
+    return f"FLOPs are approximate: these are not counted: {', '.join(omitted)}." if omitted else ""
 
 
 @dataclass

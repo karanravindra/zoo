@@ -1,6 +1,6 @@
 """Token corpora cached on disk as shards, mirroring what `ImageDataset` does for images (tokenizer-agnostic).
 
-`write_token_corpus` streams token-id sequences into `a build directory under <cache_dir>/<split>` (uint16
+`write_token_corpus` streams token-id sequences into a build directory under `<cache_dir>/<split>` (uint16
 if the vocab fits, else uint32) plus `meta.json`, holding at most about `shard_tokens` tokens in RAM. A shard closes
 at a sequence boundary once it has `shard_tokens` tokens, so keep sequences small (a document, or a few thousand of
 them) for even shards. `Shards` is the read side: the shards as one logical, memory-mapped token array. Caches

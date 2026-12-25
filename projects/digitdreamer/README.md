@@ -46,4 +46,4 @@ Notes:
   `load_module(LitFlow, path)` is all sampling needs. It applies the EMA weights when the run had `--ema`, which is the default for the flow.
 - The flow's splits are the AE's own, so it never trains on an image the AE validated on.
 - Images live in [-1, 1]; flow time runs from t=0 (noise) to t=1 (data).
-- Comparing AE runs (the old `compare_ae.py`) is done in W&B: group by `ae`, and chart `val/mse` against the config columns.
+- Compare AE runs in W&B: group by `ae`, and chart `val/mse` against the config columns.

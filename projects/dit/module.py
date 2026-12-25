@@ -14,10 +14,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from config import Config
+from config import Config, check_device, check_positions
 from data import is_ae_ckpt
+from layers.fp8 import to_float8
+from layers.position import apply_rope, rope_2d, sincos_2d
+from optim.dit import build_optimizer
 
-from zoo.training import JointOptimizer, compile_, load_module, log_images, make_scheduler, muon_class
+from zoo.nn.mlp import SwiGLU
+from zoo.training import compile_, load_module, log_images, make_scheduler
 
 SIZES = {"Ti": (12, 192, 3), "S": (12, 384, 6), "B": (12, 768, 12), "L": (24, 1024, 16), "XL": (28, 1152, 16)}  # depth, width, heads
 FREQ_DIM = 256
@@ -29,49 +33,6 @@ def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -
     freqs = torch.exp(-math.log(max_period) * torch.arange(half, device=t.device, dtype=torch.float32) / half)
     args = 1000.0 * t.float()[:, None] * freqs[None]
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-
-
-REF_GRID = 16  # every grid spans this many position units, whatever its resolution: 8x8 and 16x16 are the same picture sampled twice
-
-
-def sincos_2d(dim: int, grid: int) -> torch.Tensor:
-    """Fixed 2D sin-cos position embedding of a grid x grid token layout, (1, grid*grid, dim). Cell centres sit at
-    (i + 0.5) * REF_GRID / grid, so layouts of different resolution share one coordinate range."""
-    def one_d(d: int, pos: torch.Tensor) -> torch.Tensor:
-        omega = 1.0 / 10000 ** (torch.arange(d // 2, dtype=torch.float64) / (d / 2))
-        out = pos.double().flatten()[:, None] * omega[None]
-        return torch.cat([out.sin(), out.cos()], dim=1)
-
-    pos = (torch.arange(grid) + 0.5) * REF_GRID / grid
-    ys, xs = torch.meshgrid(pos, pos, indexing="ij")
-    return torch.cat([one_d(dim // 2, ys), one_d(dim // 2, xs)], dim=1).float()[None]
-
-
-def rope_2d(head_dim: int, grid: int, theta: float = 10000.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Axial 2D rotary embedding of a grid x grid layout: (cos, sin), each (grid*grid, head_dim / 2). The first half of the angles
-    turns with the row, the second with the column, at the same normalised coordinates as `sincos_2d`."""
-    quarter = head_dim // 4
-    omega = 1.0 / theta ** (torch.arange(quarter, dtype=torch.float64) / quarter)
-    pos = (torch.arange(grid) + 0.5) * REF_GRID / grid
-    ys, xs = torch.meshgrid(pos, pos, indexing="ij")
-    angle = torch.cat([ys.flatten()[:, None] * omega, xs.flatten()[:, None] * omega], dim=1)
-    return angle.cos().float(), angle.sin().float()
-
-
-def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """x (B, heads, N, head_dim): rotate the pairs (x[i], x[i + head_dim / 2]) by the angles."""
-    x1, x2 = x.chunk(2, dim=-1)
-    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, dim: int, hidden: int):
-        super().__init__()
-        self.w1, self.w3, self.w2 = nn.Linear(dim, hidden, bias=False), nn.Linear(dim, hidden, bias=False), nn.Linear(hidden, dim, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
 class Attention(nn.Module):
@@ -122,8 +83,7 @@ class DiT(nn.Module):
         super().__init__()
         depth, dim, heads = SIZES[model]
         self.channels, self.patch, self.dim, self.head_dim, self.rope, self.learned_pos = channels, patch, dim, dim // heads, rope, learned_pos
-        if rope and learned_pos:
-            raise ValueError("learned_pos replaces the position table; RoPE has none")
+        check_positions(rope, learned_pos)
         self.patch_embed = nn.Conv2d(channels, dim, patch, patch)
         for g in grids:  # the token grids (latent side / patch) it will see; `add_grid` makes others before a forward pass
             self.add_grid(g)
@@ -219,18 +179,6 @@ def sample_latents(model: DiT, y: torch.Tensor, tags: torch.Tensor | None, shape
     return x
 
 
-def to_float8(dit: DiT, recipe: str) -> None:
-    """Swaps the attention and MLP Linears of the blocks for torchao's `Float8Linear` in place: float8 matmuls in the forward and
-    backward pass, the weights kept in their own precision (parameter names do not change, so a plain `DiT` loads the checkpoint).
-    The adaLN modulation Linears stay bf16: they see one row per image (the batch size), too few to gain from float8."""
-    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
-
-    def eligible(mod: nn.Module, fqn: str) -> bool:
-        return isinstance(mod, nn.Linear) and mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and ".ada" not in f".{fqn}"
-
-    convert_to_float8_training(dit.blocks, config=Float8LinearConfig.from_recipe_name(recipe), module_filter_fn=eligible)
-
-
 class LitDiT(L.LightningModule):
     """The DiT, the latent statistics, and the settings that rebuild it. The autoencoder is not part of the checkpoint (a copy is 1.7 GB):
     `generate` loads the autoencoder from `cfg.vae` (the Hugging Face cache) when first asked for pictures."""
@@ -320,8 +268,7 @@ class LitDiT(L.LightningModule):
 
     def setup(self, stage: str) -> None:
         if stage == "fit" and self.cfg.fp8 != "off":
-            if self.device.type != "cuda":
-                raise SystemExit("--fp8 needs a CUDA GPU")
+            check_device(self.cfg, self.device.type)
             to_float8(self.dit, self.cfg.fp8)  # before the compile
         if stage == "fit" and self.cfg.compile:
             compile_(self.dit)
@@ -383,17 +330,5 @@ class LitDiT(L.LightningModule):
         self._log_samples("test")
 
     def configure_optimizers(self):
-        cfg = self.cfg
-        named = list(self.named_parameters())
-        muon = [p for n, p in named if cfg.optimizer == "muon" and p.ndim == 2 and n.startswith("dit.blocks.")]  # torch's Muon takes 2D matrices only: the blocks' linears
-        taken = {id(p) for p in muon}
-        rest = [p for _, p in named if id(p) not in taken]
-        adamw = torch.optim.AdamW(rest, lr=cfg.lr, weight_decay=cfg.weight_decay)
-        if not muon:
-            opt = adamw
-        else:
-            muon_cls, impl = muon_class(cfg.muon_impl)
-            matrices = muon_cls(muon, lr=cfg.muon_lr or cfg.lr, weight_decay=cfg.weight_decay, momentum=cfg.muon_momentum, adjust_lr_fn="match_rms_adamw")
-            opt = JointOptimizer([matrices, adamw])
-            print(f"Muon ({impl}): {sum(p.numel() for p in muon) / 1e6:.2f}M parameters in {len(muon)} matrices; AdamW: {sum(p.numel() for p in rest) / 1e6:.2f}M")
+        opt = build_optimizer(self, self.cfg)
         return {"optimizer": opt, "lr_scheduler": make_scheduler(opt, self.cfg, int(self.trainer.estimated_stepping_batches))}

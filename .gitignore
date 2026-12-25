@@ -1,6 +1,7 @@
 /data
 /runs
 /tmp/
+/play/.data/
 
 # Python
 __pycache__/

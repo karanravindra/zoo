@@ -49,6 +49,7 @@ const EMPTY = new Set<number>()
 export function SelectionPanel() {
   const {
     name,
+    meta,
     model,
     selection,
     setSelection,
@@ -74,6 +75,7 @@ export function SelectionPanel() {
   const [open, setOpen] = useState<number | null>(null)
   const [busy, setBusy] = useState<"tag" | "similar" | "undo" | null>(null)
   const [k, setK] = usePersisted("similar.k", 48)
+  const [thumb, setThumb] = usePersisted("selection.thumb", 192)
   const [similar, setSimilar] = useState<{
     ids: number[]
     sims: number[]
@@ -320,6 +322,23 @@ export function SelectionPanel() {
         layouts of other items or settings.
       </p>
 
+      {meta?.modality === "image" && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          Picture size
+          <div className="w-32">
+            <Slider
+              value={[thumb]}
+              min={96}
+              max={256}
+              step={16}
+              onValueChange={(v) => setThumb(Array.isArray(v) ? v[0] : v)}
+              aria-label="Picture size"
+            />
+          </div>
+          <span className="tabular-nums">{thumb}</span>
+        </div>
+      )}
+
       {similar && (
         <>
           <Separator />
@@ -346,7 +365,7 @@ export function SelectionPanel() {
               </Button>
             </div>
           </div>
-          <ItemGrid>
+          <ItemGrid thumb={thumb}>
             {similarItems.items.map((it, i) => (
               <ItemCard
                 key={it.id}
@@ -394,7 +413,7 @@ export function SelectionPanel() {
               selection or keep only them.
             </p>
           )}
-          <ItemGrid>
+          <ItemGrid thumb={thumb}>
             {items.map((it) => (
               <ItemCard
                 key={it.id}
@@ -412,14 +431,25 @@ export function SelectionPanel() {
   )
 }
 
-function ItemGrid({ children }: { children: React.ReactNode }) {
+/** Pictures in as many columns as fit at about `thumb` pixels each; texts one per row. */
+function ItemGrid({
+  thumb,
+  children,
+}: {
+  thumb: number
+  children: React.ReactNode
+}) {
   const { meta } = useApp()
+  const image = meta?.modality === "image"
   return (
     <div
-      className={
-        meta?.modality === "image"
-          ? "grid grid-cols-2 gap-2"
-          : "flex flex-col gap-2"
+      className={image ? "grid gap-2" : "flex flex-col gap-2"}
+      style={
+        image
+          ? {
+              gridTemplateColumns: `repeat(auto-fill, minmax(min(${thumb}px, 100%), 1fr))`,
+            }
+          : undefined
       }
     >
       {children}

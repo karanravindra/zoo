@@ -43,13 +43,13 @@ a source needs its shards in one flat folder), and each folder is one `--source`
 attribute, age and race columns are the datasets' own labels, shown as they came (as colors or filters, not as tags).
 
 The website serves `web/dist`. To work on the frontend, run `serve` and, in `web/`, `npm run dev` (Vite proxies `/api` to
-port 8000). The older marimo notebook still works: `uv run marimo edit projects/tagger/app.py -- --name faces`.
+port 8000).
 
 Tests (they use a synthetic dataset and a fake Ollama, never your data or a model):
 
 ```
-uv run --group tagger --with pytest pytest projects/tagger/test_tagger.py                     # the API
-(cd projects/tagger/web && npm test)                                                          # selection geometry, decision drafts
+uv run --group tagger pytest projects/tagger/tests                                            # the API
+(cd projects/tagger/web && npm test)                                                          # selection geometry, tour, decision drafts
 (cd projects/tagger/web && npm run typecheck && npm run lint)
 ```
 
@@ -75,9 +75,10 @@ Files:
 - `server.py`: the API (and, once built, the site). It keeps no selection; the browser sends item ids.
 - `web/`: the frontend: Vite, React, TypeScript, Tailwind and [shadcn/ui](https://ui.shadcn.com) (Base UI, `nova`
   preset; add components with `npx shadcn@latest add <name>` inside `web/`). `src/store.tsx` holds the shared state,
-  `src/components/Scatter.tsx` is the canvas plot, `src/panels/` has one file per tab, `src/lib/api.ts` types the API.
-- `app.py`: the marimo notebook, kept until the site covers it.
-- `test_tagger.py`: the API tests.
+  `src/components/Scatter.tsx` is the canvas plot (`TourPlot.tsx` turns it, with the maths in `src/lib/tour.ts`),
+  `src/panels/` has one file per tab, `src/lib/api.ts` types the API.
+- `labels.py`: `facet:value` labels from several labellers (`facets.json`, `labels.parquet`); nothing in the app calls it yet.
+- `tests/`: the API tests (`conftest.py` makes the project importable).
 
 ## Embedding models
 
@@ -115,11 +116,12 @@ gives the better map is a matter of looking: it has not been measured.
 - **Plot**: a UMAP (or the first two PCs) of the chosen embedding, colored by any low-cardinality column, by tag, by a
   probe's predictions or by a decision's answers (numbers get a gradient). Tools: lasso, box and pan; scroll to zoom,
   double-click to reset, right-drag always pans, Shift adds to the selection and Alt takes away. Click a color in the
-  legend to select it. Hover a point for its picture or text, tags and scores. Switching the embedding in the top
-  bar replaces the notebook's side-by-side compare.
+  legend to select it (with Shift or Alt to add or take away). Hover a point for its picture or text, source, tags,
+  probe predictions and decision scores.
 - **Selection** tab: tag or untag the selection, *Zoom in* (fit a layout on the selection alone with the settings of the
   Project tab; see below), *Find similar* (the items nearest the selection's centroid, which
   can be selected), and tick items to drop them from the selection or keep only them. Click an item for the whole text.
+  *Picture size* sets how many pictures fit across.
 - **Search** tab (image datasets): type a text query ("a person wearing sunglasses"); the best *k* items by cosine
   similarity become the selection, shown with their scores, so tagging, *Zoom in* and the rest apply. Separate
   phrasings of one query with `;` (up to 8): their text embeddings are averaged and re-normalised. The query goes
@@ -135,18 +137,29 @@ gives the better map is a matter of looking: it has not been measured.
   join it, are removed from it, or are kept only if already selected (*Within*, which chains one filter after another).
   This is done in the page from the column it already loads, with no request. *Fit a layout* fits a 2-D layout on the
   selection, on the shown layout's items (to refit them with other settings) or on everything: UMAP (neighbors, minimum
-  distance and seed) or the first two principal components, on any of the dataset's embeddings. Each layout becomes a
-  tab under the main plot (up to 12), labelled with how it was made, so two embeddings or two settings can be compared;
-  selecting in a layout selects those items everywhere, so the next filter or fit can start from them. The main plot
-  always shows the whole dataset. A layout is fit by the server on request (`POST /api/datasets/<name>/zoom`), not
-  cached: UMAP is single-threaded and took about half a minute for 8,000 items here. Layouts live in the page, so a
-  reload loses them. Switching dataset clears them; switching the main plot's embedding or view does not.
+  distance and seed), the first two principal components, or a tour (below), on any of the dataset's embeddings. Each
+  layout becomes a tab under the main plot (up to 12), labelled with how it was made, so two embeddings or two settings
+  can be compared; selecting in a layout selects those items everywhere, so the next filter or fit can start from them.
+  The main plot always shows the whole dataset. To compare embeddings side by side, fit *Everything* on the other one:
+  the two plots share selection and colors. A layout is fit by the server on request
+  (`POST /api/datasets/<name>/zoom`). UMAP is single-threaded and took about half a minute for 8,000 items here; one of
+  everything is cached next to the embedding like the main plot's, one of part of the dataset is not (and takes at most
+  20,000 items). Layouts live in the page, so a reload loses them. Switching dataset clears them; switching the main
+  plot's embedding or view does not.
+- **Tour** (a method of *Fit a layout*; with it chosen, *Zoom in* tours the selection): the items on their top 8
+  principal components, turning from one pair to the next (1x2, 3x2, 3x4, ... 1x8) by rotating one screen axis at a
+  time, so groups that the first two components hide come apart. It has play/pause and a position slider, keeps its
+  scale while turning, and pressing on the points pauses it, so they hold still under the lasso. With reduced motion
+  set in the system, it starts paused.
 - **Decisions** tab: see below.
 - **Probes** tab: a task is a named set of tags used as classes (`species` = lion, tiger, jaguar), saved in
-  `tasks.json`. *Train* fits a logistic regression per task on the current embedding, over the items carrying exactly
-  one of the task's tags, and reports cross-validated accuracy and per-class precision/recall. Then it can select the
-  most uncertain unlabeled items (the best ones to label next), select confident predictions of a class, or accept its
-  predictions for the current selection as tags. Predictions are kept in memory: train again after a server restart.
+  `tasks.json`. It shows how many items each class has now, how many are unlabeled and how many are left out for
+  carrying two classes. *Train* fits a logistic regression on the current embedding, over the items carrying exactly
+  one of the task's tags, and reports cross-validated accuracy and per-class precision/recall (*Train all* does every
+  task). Then it can select the most uncertain unlabeled items (the best ones to label next), select confident
+  predictions of a class, or accept its predictions for the current selection as tags. The server keeps them in memory
+  (train again after a restart): a result per task and embedding, and, for *Color by* and the hover, each task's latest
+  predictions from whichever embedding it was last trained on.
   Cross-validated accuracy is not an independent test if the tags came from lassoing clusters of the same embedding.
 - **Tags** tab: counts; click a tag to select its items; the pencil on a row renames it (Enter saves, Escape cancels).
 - Your choices persist in the browser's localStorage (`tagger.*` keys) and come back after a reload: the dataset, the open tab,
@@ -218,5 +231,5 @@ tags as they were in `tags.before-merge.parquet` (the latest merge only); a plai
 
 ## Not built yet
 
-The notebook's PCA grand tour (dtour) and a linked second embedding plot; crop embeddings for local attributes (eye color), tag
-provenance (human vs. accepted prediction or decision), clustering, export of tagged items, persisting probe predictions.
+Crop embeddings for local attributes (eye color), tag provenance (human vs. accepted prediction or decision), clustering,
+export of tagged items, persisting probe predictions, keeping layouts across a reload.

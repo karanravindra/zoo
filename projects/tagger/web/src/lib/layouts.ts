@@ -1,9 +1,9 @@
-// The layouts: 2-D fits of some items, kept as tabs so one set of data can be seen from several angles.
+// The layouts: 2-D fits (and tours) of some items, kept as tabs so one set of data can be seen from several angles.
 
 import type { ZoomData } from "./api"
 
 export interface ProjectionSettings {
-  method: "umap" | "pca"
+  method: "umap" | "pca" | "tour"
   model: string // "" = the embedding the main plot shows
   nNeighbors: number
   minDist: number
@@ -29,7 +29,9 @@ export function describeLayout(z: ZoomData): string {
   const how =
     z.method === "umap"
       ? `UMAP, ${z.n_neighbors} neighbors, min dist ${z.min_dist}, seed ${z.seed}`
-      : "PCA (first two components)"
+      : z.method === "tour"
+        ? `tour of the top ${z.pcs?.length} principal components`
+        : "PCA (first two components)"
   return `${z.ids.length} items · ${how} · ${z.model}`
 }
 

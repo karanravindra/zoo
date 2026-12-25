@@ -29,7 +29,7 @@ PROJECT = "interp"
 class CheckConfig:
     """Cheap sanity check, no training: the GPT's own loss on a few validation windows, and one CLT forward/backward on CPU."""
 
-    ckpt: str = ""  # a gpt run's checkpoint
+    ckpt: str  # a gpt run's checkpoint
     use_ema: bool = True  # EMA weights rather than the live ones
     windows: int = 8  # validation windows to score
     n_latents: int = 256  # CLT features per layer for the throwaway CLT

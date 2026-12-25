@@ -10,6 +10,7 @@ import { useMemo, useState } from "react"
 import { HoverCard } from "@/components/HoverCard"
 import { Legend } from "@/components/Legend"
 import { Scatter, type HoverInfo } from "@/components/Scatter"
+import { TourPlot } from "@/components/TourPlot"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -167,7 +168,23 @@ export function MainView() {
             <ResizableHandle withHandle />
             <ResizablePanel id="zoom-plot" defaultSize="38%" minSize="15%">
               <div className="relative h-full">
-                {zoomed && zoom && (
+                {zoomed && zoom?.pcs && (
+                  <TourPlot
+                    key={activeLayout}
+                    pcs={zoom.pcs}
+                    title={`${describeLayout(zoom)}. Selecting here selects the items for tagging.`}
+                    encoded={zoomed.enc}
+                    selMask={zoomed.mask}
+                    selection={zoomed.positions}
+                    tool={tool}
+                    pointSize={3.2}
+                    onSelect={(pos) =>
+                      setSelection(pos.map((p) => zoom.ids[p]))
+                    }
+                    onHover={onHover(zoom.ids)}
+                  />
+                )}
+                {zoomed && zoom && !zoom.pcs && (
                   <Scatter
                     className="h-full w-full"
                     x={zoomed.x}
@@ -206,7 +223,7 @@ export function MainView() {
                     </span>
                   ))}
                 </div>
-                {zoom && (
+                {zoom && !zoom.pcs && (
                   <p className="absolute bottom-3 left-3 max-w-[90%] rounded-lg border bg-popover/90 px-2 py-1 text-xs shadow-sm backdrop-blur">
                     {describeLayout(zoom)}. Selecting here selects the items for
                     tagging.

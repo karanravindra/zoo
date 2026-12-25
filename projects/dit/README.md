@@ -22,8 +22,46 @@ uv run --group dit projects/dit/cli.py train --cond class+tags --tagger afhq   #
 uv run --group dit projects/dit/cli.py sample <checkpoint> --tags fur:orange   # a grid, rows = classes
 ```
 
+The other subcommands of `cli.py` are `faces`, `images`, `ae`, `rfid`, `bench` and `mirror`, each described below; `<command> --help` lists its flags.
+
 `train --help` lists every flag. Useful ones: `--model Ti|S|B|L|XL`, `--batch-size` (lower it if B/1 runs out of the 16 GB),
 `--dev --no-compile --max-steps 5` for a throwaway smoke run, `--wandb offline` for no network.
+
+## Layout
+
+| Path | What is in it |
+| --- | --- |
+| `cli.py` | the one entry point, a tyro subcommand per step |
+| `config.py` | every command's settings, grouped by option, and the checks on which settings go together (`check_*`) |
+| `data.py` | the image folders, the latent and pixel caches and the datamodules |
+| `module.py` | the DiT, the sampler and `LitDiT` |
+| `ae.py` | the tokenizer (`TiTok`) and `LitAE` |
+| `layers/` | `moe`, `bottleneck` (continuous or FSQ), `position` (sin-cos, RoPE, the learned grid), `heads` (which kernels run the refine head), `fp8` |
+| `kernels/` | the tokenizer's own kernels: `titok.py` + `titok.metal` (Metal), `refine.py` (Triton) |
+| `optim/` | what is trained and by which optimizer: `tokenizer`, `dit` |
+| `commands/` | the longer subcommands: `prepare` (also `images`, `faces`), `rfid`, `bench`, `sample` (also `mirror`) |
+| `evals/` | `rfid` (Inception features and the Fréchet distance) |
+| `tests/` | `uv run --group dit pytest projects/dit/tests` from the repo root (CUDA and Triton tests are skipped without them) |
+| `sweeps/`, `assets/`, `notes/` | the W&B sweep config, the mirror figure, write-ups |
+
+Shared code used here: `zoo.nn.image` (reconstruction and frequency losses, LPIPS, the perceptual gradient network, the PatchGAN, the decoder heads), `zoo.kernels.mps` (Metal attention and Muon),
+`zoo.kernels.gmm` (Triton experts), `zoo.nn.mlp.SwiGLU` and `zoo.training` (`BatchedMuon`, `JointOptimizer`). Their tests are in the repo's `tests/`.
+
+The options of the tokenizer, each off or at its plain value by default:
+
+| Option | Switched on by | Code |
+| --- | --- | --- |
+| RoPE, SwiGLU, RMSNorm | `--rope`, `--swiglu`, `--rmsnorm` | `layers/position.py`, `zoo.nn.mlp` |
+| Recurrent patch reads | `--num-reads N` | `ae.py` (`Block`, `Encoder`, `Decoder`) |
+| Registers | `--enc-registers N`, `--dec-registers N` | `ae.py` |
+| Discrete tokens | `--quantizer fsq` | `layers/bottleneck.py` |
+| Mixture of experts | `--moe-experts N` | `layers/moe.py` |
+| Refine head | `--refine-width N` | `zoo.nn.image.refine_head`, `layers/heads.py`, `kernels/refine.py` |
+| Metal | `--attn-impl metal`, `--mps-kernels auto\|fused` | `zoo.kernels.mps`, `kernels/titok.py` |
+| Edge and frequency losses | `--edge-weight W`, `--fft-weight W` | `zoo.nn.image.losses` |
+| Perceptual gradient network | `--pgn-every K` | `zoo.nn.image.pgn` |
+| PatchGAN | `--gan-weight W` | `zoo.nn.image.gan` |
+| Muon, partial training | `--optimizer muon`, `--train ...` | `optim/tokenizer.py` |
 
 ## Resolutions
 
@@ -77,12 +115,12 @@ Sampling options need no retraining and are flags of `train` (for the logged gri
 | `--cfg-start` / `--cfg-end` | apply guidance only for flow times in that interval (0 = noise, 1 = data); `--cfg-start 0.3` switches it off at the noisiest steps |
 | `sample --cfgs 1 2 3 4` | a guidance-scale sweep: one grid per scale, the same noise, files named `<out>_cfg<scale>` |
 
-None of these has been run on the real data or the GPU; the CPU checks cover the shapes, the integrators (exact on a straight path, Heun uses 2N-1 evaluations), the guidance interval, and a full Lightning loop with every flag on.
+None of these has been run on the real data or the GPU.
 
 ## Our own autoencoder (`ae`)
 
 `cli.py ae` trains a TiTok-style 1D tokenizer (Yu et al., "An Image is Worth 32 Tokens") on the AFHQv2 pixels, in place of the pretrained
-DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageData` in `data.py`.
+DC-AE. Its network and `LitAE` are in `ae.py`, its settings are `AEConfig` in `config.py`, its data `ImageData` in `data.py`.
 
 - **Network.** A ViT encoder reads the patches plus `--num-tokens` learned latent tokens and keeps only the latent tokens; a ViT decoder
   gets those tokens beside one mask token per patch. A convolutional head (`--spatial-width 16`) mixes neighboring patch features and
@@ -99,13 +137,13 @@ DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageDa
   checkpoint; `val/psnr`, `val/ssim`, `val/lpips` and a `val/recon` grid (top row images, bottom row reconstructions) go to W&B.
   The LPIPS backbone's torchvision weights are downloaded on first use. `--lpips-net none` skips LPIPS entirely (never built, no
   `val/lpips`, `val/loss` is L1 alone): faster steps, softer reconstructions.
-- **Perceptual gradient network (`--pgn-every K`).** Replaces the LPIPS backward pass on most steps (Nikulin et al., arXiv:2105.01957; `pgn.py`). A 1.75M-parameter UNet takes the reconstruction and the
+- **Perceptual gradient network (`--pgn-every K`).** Replaces the LPIPS backward pass on most steps (Nikulin et al., arXiv:2105.01957; `zoo.nn.image.pgn`). A 1.75M-parameter UNet takes the reconstruction and the
   target and predicts the gradient of the LPIPS loss with respect to the reconstruction; the tokenizer is trained on that prediction. On every K-th step (and every step of the first `--pgn-warmup`, 500)
   the true gradient is computed (the LPIPS network on `--pgn-chunk` images at a time: VGG at a batch of 128 does not fit in 16 GB), used for the tokenizer exactly as without PGN, and trains the student
   (MSE to the true gradient, in units of its running RMS). It needs `--lpips-net` vgg, alex or squeeze (the teacher, also the `val/lpips` metric: validation always scores the true LPIPS). Logged on every
   step, measured on the true-gradient steps: `pgn/cos` (cosine between the student's prediction and the true gradient on the batch, before the student learns from it: the number to watch, the paper's
-  downstream values were 0.6 to 0.8), `pgn/mse`, `pgn/scale`, `stats/grad_norm_pgn`. Not the paper: the output is bounded (4 tanh(x/4)) instead of a proxy target, and there is no VGG or L1 term in
-  the student's loss. Step time at batch 128, 256 px, w192/d6 with the refine head (RTX 5070 Ti, compiled): true VGG every step 466 ms, `--pgn-every 4` 190 ms, `--pgn-every 8` 137 ms (the non-refresh
+  downstream values were 0.6 to 0.8), `pgn/mse`, `pgn/scale`, `stats/grad_norm_pgn`. As in the paper the student outputs a proxy target image (bounded to `1.1 * tanh(x)`) and the tokenizer is pushed by the gradient of an MSE to it; unlike the paper the student's loss is the MSE to the true gradient plus
+  (1 - cosine), with no VGG or L1 term, and the student is only used while its running cosine is above `--pgn-min-cos`. Step time at batch 128, 256 px, w192/d6 with the refine head (RTX 5070 Ti, compiled): true VGG every step 466 ms, `--pgn-every 4` 190 ms, `--pgn-every 8` 137 ms (the non-refresh
   steps take 98 ms, a tokenizer without LPIPS about 80). Whether the student keeps VGG's benefit for rFID is the experiment, not a given.
   `--pgn-every 1` is the true LPIPS on every step through the same chunked path (the control that fits in memory at a batch of 128, where plain `--lpips-net vgg` runs out of it).
 - **GAN, as a later run.** `--gan-weight 0.05` adds a PatchGAN hinge loss and trains a discriminator beside the tokenizer (one
@@ -128,7 +166,7 @@ DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageDa
     matrices of the width-192 model), so the GPU idles while the CPU launches them: on the RTX 5070 Ti (W&B, width 192, depth 6 + 6, SwiGLU, batch 128) it ran 13.3 steps/s
     against AdamW's 18.5. `BatchedMuon` stacks the matrices of one shape (every `qkv`, every `proj`, ...) and runs the Newton-Schulz iteration as `bmm` calls over the stack,
     with the momentum, the decay and the update as `torch._foreach_*` calls: 104 aten ops per step for the same model (counted on the CPU), independent of the depth.
-    Checked on the CPU (`test_optim.py`): same parameters as torch's after several steps (bit-identical on this CPU, within bf16 rounding in general), the same
+    Checked on the CPU (`tests/test_muon.py`, `projects/dit/tests/test_optim.py`): same parameters as torch's after several steps (bit-identical on this CPU, within bf16 rounding in general), the same
     checkpoint round trip, and a Lightning run stopped and resumed from `last.ckpt` equal to the uninterrupted one. Measured on the CPU with the shapes shrunk 24x (so that
     the launch overhead is what is timed; the real shapes there time a slow bf16 matmul): 7.2 ms a step for torch's, 3.0 ms for the batched one. **Not measured on the
     GPU yet** (it was busy): time it with `cli.py bench --full --variants dense --optimizer muon --muon-impl torch` (and `batched`) with the model flags of the run.
@@ -141,7 +179,7 @@ DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageDa
     grew a regular lattice of tiny saturated dots, one per 16 px cell (the window stride and the patch size; the error spectrum has peaks at multiples of 16 cycles per image, 4.2 times the
     median against 1.4 for the baseline and for `lap`), and a toy lattice of 2 x 2 px dots removes 4 to 12% of both amplitude losses and nothing of `lap`'s. Any loss that sees only amplitudes
     can be paid with noise placed anywhere, so `amp` and `wamp` are not recommended; `lap` (phase-aware) showed neither artifact. Gradient-matched weight of `wamp` about 5.7 (5.3 to 6.1).
-    `lap` a
+    `lap` is a
     Laplacian pyramid L1 (4 bands of 2 to 32 px periods, weighted 8, 4, 2, 1 from the finest: an earlier version had the weights the other way round, so the coarse bands counted most; fixed before any run used it); `focal` the focal frequency loss on the RGB complex spectra (phase too; about 4 times the cost).
     The FFTs run in float32 under autocast, and the losses are compiled with the others (`--compile-loss`). Cost per step at batch 128, 256 px (compiled,
     forward + backward, the loss alone, RTX 5070 Ti): edge 2.7 ms, `amp` 3.0, `lap` 2.3, `focal` 10.9, against a step of about 180 ms.
@@ -163,30 +201,30 @@ DC-AE. Files: `ae.py` (network and `LitAE`), `AEConfig` in `config.py`, `ImageDa
     width 384, depth 6). `--moe-routing token` (default): a softmax router, each token uses its top-k experts, plus a balance loss (`--moe-aux 0.01`,
     logged as `train/moe_balance` and `train/moe_imbalance`; `val/loss` is unchanged). All experts are evaluated and the unchosen ones multiplied by
     zero (static shapes, so it compiles): +23% compute (72.8 against 59.2 GFLOP per image at 256 px) and visibly slower. `--moe-impl auto` (default; `triton`
-    forces it) runs the sparse Triton kernels of `zoo.gmm` (shared with `projects/gpt`) on CUDA with bf16 instead, which computes only the chosen experts; `dense` forces
+    forces it) runs the sparse Triton kernels of `zoo.kernels.gmm` (shared with `projects/gpt`) on CUDA with bf16 instead, which computes only the chosen experts; `dense` forces
     the masked path. The kernel path is checked on CPU against a plain-torch stand-in for the sorted-routing glue; its parity with the masked path on the GPU is
-    `projects/dit/test_moe.py` (`uv run --group dit python -m unittest projects/dit/test_moe.py -v`), which I had not run on a GPU when this was written.
+    `projects/dit/tests/test_moe.py` (`uv run --group dit pytest projects/dit/tests/test_moe.py`), which had not been run on a GPU when this was written.
     `--moe-routing expert` (expert choice): each expert takes its best `top-k * n / experts` tokens of each sequence, so only those are computed
     (59.2 GFLOP, the same as dense), the load is even by construction and there is no balance loss; a token may be taken by no routed expert, and
     the shared one covers it. Both are checked against per-token / per-expert reference loops on CPU.
   - **Speed.** `cli.py bench` takes the same model flags as `ae` and times the tokenizer's training step (forward, backward, L1, edge and balance losses; no
-    LPIPS, optimizer or data) under `--variants dense token-triton token-dense expert`, with peak memory; `--profile` lists each variant's most expensive CUDA
+    LPIPS, optimizer or data unless `--full`) under `--variants dense token-triton token-dense expert`, with peak memory, appending a row per variant to `--out` (`<runs>/dit-ae/bench.csv`; nothing goes to W&B); `--profile` lists each variant's most expensive CUDA
     kernels. It needs a free GPU (it refuses to start when another process holds more than half of it). Measured on an RTX 5070 Ti, batch 128, 256 px,
     width 384 / depth 6 / 6 heads / MLP ratio 4 (ms per step of the network alone, no LPIPS or optimizer): dense 176, token-triton 189, token-dense 207,
     expert 226, so the experts cost +7% with the Triton kernels. Do not compare W&B steps/s across model sizes: the runs of the flag ablations (base 10.7, + refine 8.9,
     + edge 8.1, + rope/swiglu/rmsnorm 7.9 steps/s) are width 192, 3 heads, MLP ratio 3, about a quarter of the FLOPs of the width-384 MoE runs.
     The biggest MoE kernels were the weight-gradient ones (about 1 ms per call), which had one program per (expert, tile) looping over all of an expert's rows, 48 to 96 programs
-    on 70 SMs with 2 experts; `zoo.gmm` now splits the rows (`_splits`, about 4 programs per SM, 1 = unchanged with many experts): 3.5 -> 3.0 ms per layer forward+backward
+    on 70 SMs with 2 experts; `zoo.kernels.gmm` now splits the rows (`_splits`, about 4 programs per SM, 1 = unchanged with many experts): 3.5 -> 3.0 ms per layer forward+backward
     at these shapes (balanced routing), 4.0 -> 3.0 ms with 80/20 routing, and 199 -> 189 ms per step of the network.
   None of these has been measured on the faces data yet: compare them on `val/loss`, `val/edge` and `test/rfid` against a run without them.
 
 Runs go to their own W&B project, `dit-ae` (local files in `<runs>/dit-ae/<run id>/`), apart from the DiT's `dit`.
 
 - **rFID.** The test step also logs `test/rfid`: the Fréchet distance between Inception-v3 features of the test images and of their
-  reconstructions (EMA weights, `rfid.py`, torch-fidelity's Inception; its weights download on first use). It runs over the 1,467 test
+  reconstructions (EMA weights, `evals/rfid.py`, torch-fidelity's Inception; its weights download on first use). It runs over the 1,467 test
   images only, so it is biased upwards and noisy: compare runs with each other, not with published rFIDs. `cli.py rfid` scores runs that
   were trained before it existed (their best checkpoint, or `--last`; all `ae` runs, or `--runs <ids>`): it writes `<run dir>/rfid.json`
-  and `test/rfid` into the run's W&B summary, and skips diverged (non-finite) runs.
+  and one row per run into `--out` (`<runs>/dit-ae/rfid.csv`), adds the scores to the run's W&B summary only with `--wandb`, and skips diverged (non-finite) runs.
 - **Pixel cache.** `cli.py images --size 256` decodes and resizes every image once into `data/afhq_v2/pixels/256/pixels.npy` (uint8,
   3.1 GB at 256 px, 12.4 GB at 512; rows in the order of `index.parquet`). `ae` uses the cache for its `--size` when it exists, as a
   memory-mapped array read a batch at a time with no loader workers; without one it decodes the PNGs every epoch and says so. Build one
@@ -233,7 +271,7 @@ uv run --group dit projects/dit/cli.py ae "${args[@]}" --num-reads 2 --attn-impl
 `--attn-impl metal` uses `torch.mps.compile_shader` for self-attention and both directions of cross-attention. It compiles once
 per dtype and key length, independently of `torch.compile`. The kernels require 64 channels per head, a multiple of 8 queries,
 64/128/256/384 keys and fp32, bf16 or fp16 inputs. Other shapes and devices use PyTorch SDPA (also the default, `--attn-impl sdpa`).
-No checkpoint weights change. The kernels fuse the two forward products and softmax and implement backward with separate
+No checkpoint weights change. The kernels (`zoo.kernels.mps.attention`) fuse the two forward products and softmax and implement backward with separate
 query and key/value passes. They save fp32 probabilities for backward, so attention memory still grows quadratically.
 
 Isolated forward + backward, M3 Pro, PyTorch 2.15, bf16, batch 16, two heads of width 64, eager, median of five synchronized
@@ -247,8 +285,8 @@ groups of 20 calls after warmup (ms per call, with the tokenizer's packed input 
 | 256 × 256 (patches) | 2.038 | 0.889 |
 | 384 × 384 (joint) | 3.955 | 2.139 |
 
-These timings exclude projections, RoPE, losses and the optimizer. Measure whole-run throughput separately. From `projects/dit/`,
-`uv run --group dit python -m unittest test_mps_attention -v` checks outputs and Q/K/V gradients against CPU fp32 SDPA.
+These timings exclude projections, RoPE, losses and the optimizer. Measure whole-run throughput separately.
+From the repo root, `uv run pytest tests/test_mps_attention.py` checks outputs and Q/K/V gradients against CPU fp32 SDPA.
 
 ### Faster TiTok training on MPS
 
@@ -283,8 +321,8 @@ Median of five synchronized groups of eight evaluations after warmup:
 | metal | fused | 58.9 ms |
 
 This excludes input processing, optimizer, EMA and logging. Separately, the five Newton–Schulz iterations on this model's
-four matrix stacks took 4.3 ms with batched PyTorch and 2.8 ms with Metal. From `projects/dit/`, run
-`uv run --group dit python -m unittest test_mps_kernels -v` for forward, gradient, optimizer math and fallback checks.
+four matrix stacks took 4.3 ms with batched PyTorch and 2.8 ms with Metal. Run
+`uv run --group dit pytest projects/dit/tests/test_mps_kernels.py` for forward, gradient and fallback checks, and `uv run pytest tests/test_mps_muon.py` for the optimizer's math.
 
 ### Training the DiT on our tokenizer
 
@@ -332,5 +370,3 @@ uv run --group dit projects/dit/cli.py train --dataset faces_256 --vae <ae ckpt>
 - Flow time runs from t=0 (noise) to t=1 (data); training times are logit-normal by default, validation times are uniform with fixed noise.
 
 `cli.py mirror` writes the exact-versus-flipped mirror comparison to `assets/mirror_flip.png`.
-
-Files: `cli.py` (entry point), `config.py`, `data.py` (encode, tags, splits), `module.py` (DiT, sampler, LightningModule), `sweeps/conditioning.yaml`.

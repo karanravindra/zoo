@@ -2,7 +2,7 @@
 
 A small CNN (two conv blocks, global pooling, linear head) that classifies 28x28 digits. Trains on MNIST
 by default; `--dataset QMNIST` trains on QMNIST instead (same 60k train images, a 60k-image test set).
-The reference project for the Lightning + W&B layout described in `CLAUDE.md`.
+The reference project for the Lightning + W&B layout described in `projects/CLAUDE.md`.
 
 | | |
 | --- | --- |

@@ -14,7 +14,12 @@ from contextlib import contextmanager
 import torch
 import triton
 import triton.language as tl
-from model import apply_rope as _eager_rope  # bound now, before `fused_rope` replaces it in `model`
+from config import active_variants
+
+from zoo.nn import rope
+from zoo.nn.moe import MoE
+
+_eager_rope = rope.apply_rope  # bound now, before `fused_rope` replaces it in `zoo.nn.rope`
 
 
 @triton.jit
@@ -166,10 +171,7 @@ def fuse_norms(net) -> None:
 
     A model without mixture-of-experts layers also gets its residual adds fused into the norm after them (`add_rmsnorm_bf16`): a block returns its two addends as a `_Pending`, which `Llama.forward`
     hands to the next block (or to the final norm), and that one adds and normalizes them in a single pass. Nothing else of the network sees a `_Pending`."""
-    from model import MoE
-
-    cfg = net.cfg
-    if any((getattr(cfg, "delta_layers", ()), getattr(cfg, "mhc_streams", 0), getattr(cfg, "register_count", 0), getattr(cfg, "ngram_order", 0), getattr(cfg, "smear", False), getattr(cfg, "value_residual", False), getattr(cfg, "value_embeddings", False))):
+    if not all(v.fused_scoring for v in active_variants(net.cfg).values()):
         return
 
     def fused(norm):
@@ -236,7 +238,7 @@ def _rope_bf16(x, cos, sin, out, heads, seq, sb, sh, st, cs, BLOCK_H: tl.constex
 
 
 def rope_bf16(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """`model.apply_rope` for a bf16 `x` (B, H, T, head_dim) in any layout, in one pass; bit-identical to the eager version. Anything else goes to it."""
+    """`zoo.nn.rope.apply_rope` for a bf16 `x` (B, H, T, head_dim) in any layout, in one pass; bit-identical to the eager version. Anything else goes to it."""
     b, h, t, d = x.shape
     if x.dtype != torch.bfloat16 or d & (d - 1) or d < 16 or cos.stride(-1) != 1 or cos.stride() != sin.stride():
         return _eager_rope(x, cos, sin)
@@ -250,17 +252,15 @@ def rope_bf16(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Te
 
 @contextmanager
 def fused_rope(enabled: bool = True):
-    """Run `model.apply_rope` as `rope_bf16` inside the block (scoring only: training and generation keep the eager function)."""
-    import model
-
+    """Run `zoo.nn.rope.apply_rope`, which `zoo.nn.attention.Attention` calls, as `rope_bf16` inside the block (scoring only: training and generation keep the eager function)."""
     if not enabled:
         yield
         return
-    model.apply_rope = rope_bf16
+    rope.apply_rope = rope_bf16
     try:
         yield
     finally:
-        model.apply_rope = _eager_rope
+        rope.apply_rope = _eager_rope
 
 
 @triton.jit

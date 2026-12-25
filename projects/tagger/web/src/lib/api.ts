@@ -42,12 +42,16 @@ export type ColumnData =
       max: number | null
     }
 
+/** What the latest probe of each task says of an item. */
+export type Predictions = Record<string, { label: string; conf: number }>
+
 export interface Item {
   id: number
   source: string | null
   label: string | null
   tags: string[]
   scores: Record<string, number | string>
+  predictions: Predictions
   text: string | null
   chars: number | null
 }
@@ -58,6 +62,7 @@ export interface ItemDetail {
   columns: Record<string, string | number | boolean | null>
   tags: string[]
   scores: Record<string, number | string>
+  predictions: Predictions
 }
 export interface TagCount {
   tag: string
@@ -73,8 +78,9 @@ export interface ZoomData {
   ids: number[]
   x: number[]
   y: number[]
+  pcs?: number[][] | null // a tour's scores, one list per principal component
   model: string
-  method: "umap" | "pca"
+  method: "umap" | "pca" | "tour"
   n_neighbors: number | null // what the server used (clamped to the item count)
   min_dist: number | null
   seed: number
@@ -83,7 +89,7 @@ export interface ZoomData {
 export interface ZoomRequest {
   model: string
   ids: number[]
-  method: "umap" | "pca"
+  method: "umap" | "pca" | "tour"
   n_neighbors: number
   min_dist: number
   seed: number
@@ -108,6 +114,18 @@ export interface ProbeResult {
   unlabeled: number
   mean_confidence_unlabeled: number | null
   predicted_unlabeled: { predicted: string; items: number }[]
+}
+
+export interface ProbesData {
+  labels: Record<
+    string,
+    {
+      counts: Record<string, number>
+      unlabeled: number
+      conflicts: number // items carrying several of the task's tags, left out
+    }
+  >
+  results: Record<string, ProbeResult> // of the tasks trained on this embedding since the server started
 }
 
 export type QuestionType = "noul" | "choice" | "score"
@@ -292,6 +310,8 @@ export const api = {
     }),
   deleteTask: (name: string, task: string) =>
     del<Record<string, string[]>>(`/datasets/${q(name)}/tasks/${q(task)}`),
+  probes: (name: string, model: string) =>
+    get<ProbesData>(`/datasets/${q(name)}/probes?model=${q(model)}`),
   train: (
     name: string,
     body: { task: string; model: string; C: number; balanced: boolean }

@@ -61,7 +61,6 @@ class TrainConfig(RunConfig):
     ce_chunk: int = 4096  # rows per cross-entropy chunk over the 100k vocab (memory vs speed)
     epochs: int = 3
     compile: bool = False  # off by default: the valid positions per batch change shape every step, which would recompile every step
-    lr_schedule: Literal["constant", "cosine", "linear", "onecycle"] = "cosine"
     warmup: int = 200
     log_every: int = 20  # steps between logged train metrics
 

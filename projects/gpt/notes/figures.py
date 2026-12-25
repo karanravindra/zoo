@@ -1,6 +1,6 @@
 """Draws the figures of `scaling-study.md` and prints the numbers behind its tables, from the local runs of the gpt project.
 
-    uv run --group gpt projects/gpt/notes/figures.py      # PNGs into notes/assets/, markdown tables and fits on stdout
+    uv run --group gpt projects/gpt/cli.py figures      # PNGs into notes/assets/, markdown tables and fits on stdout
 
 CPU only. Reads `<runs root>/gpt/<run>/{config.json, csv/metrics.csv, eval.json}` (eval.json is the latest full eval) and
 counts parameters with the project's own `Config`. The run names below belong to the 2026-12-13 study, so a new study
@@ -10,20 +10,17 @@ needs new names. Light surface; ordered series (budgets, sizes) use the blue ram
 from __future__ import annotations
 
 import csv
-import importlib.util
 import json
 import re
-import sys
-from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 
 import numpy as np
-import tyro
+from config import Config
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
-from zoo.paths import runs_root
 from zoo.plot import plt
+
+from notes.options import Figures
 
 SIZES = (4, 6, 8, 10, 12)
 FINAL = {  # annealed finals at 20 tokens/param
@@ -83,13 +80,6 @@ RAMP5 = ["#84b9f3", "#519ced", "#257de0", "#1b64be", "#0e3d7e"]  # blue 250/350/
 RAMP3 = ["#84b9f3", "#257de0", "#0e3d7e"]  # blue 250/450/700: FLOPs budgets
 PX, DPI = 0.75, 192  # points per CSS pixel; PNGs are drawn at 2x
 MS, RING = 8.5, 2 * PX  # dot size in points (about 9 px of colour inside the ring) and the surface ring around it
-
-
-@dataclass
-class Figures:
-    out: Path = Path(__file__).resolve().parent / "assets"  # where the PNGs go
-    runs: Path = runs_root("gpt")  # run folders of the project
-    tables: bool = True  # also print the markdown tables of the note
 
 
 # ---------------------------------------------------------------- data
@@ -182,19 +172,9 @@ def cooldown_points(runs: dict) -> list[tuple[int, int, float]]:
     return rows
 
 
-@cache
-def project_config():
-    """The project's `Config` class, loaded by path (this script lives in a subfolder): it counts the parameters."""
-    spec = importlib.util.spec_from_file_location("gpt_config", Path(__file__).resolve().parents[1] / "config.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["gpt_config"] = module  # dataclasses resolve string annotations through sys.modules
-    spec.loader.exec_module(module)
-    return module.Config
-
-
 def params(run: dict) -> tuple[int, int]:
     """(all, active) parameters of a run's model: what the optimizer holds, and what one token uses."""
-    cfg = project_config()(**run["cfg"])
+    cfg = Config(**run["cfg"])
     return cfg.n_params, cfg.n_params_active
 
 
@@ -549,7 +529,3 @@ def main(cfg: Figures) -> None:
                              ("moe", table_moe(runs)), ("moe cells", table_moe_cells(runs)),
                              ("moe downstream", table_moe_downstream(runs))):
             print(f"\n## {title}\n" + "\n".join(lines))
-
-
-if __name__ == "__main__":
-    main(tyro.cli(Figures))

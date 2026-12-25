@@ -2,10 +2,10 @@
 
   uv run --group tagger projects/tagger/cli.py serve        then open http://127.0.0.1:8000
 
-Everything the notebook did is here as endpoints over `store.py`, `probe.py` and `projection.py`; `decide.py` adds the
-decision models. The server keeps no selection: the browser holds it and sends item ids. What the server does keep is the
-tags (saved to `tags.parquet` on every change), the probes' latest predictions (memory only: retrain after a restart) and
-the one running decision job.
+The endpoints sit over `store.py`, `probe.py` and `projection.py`; `decide.py` adds the decision models. The server
+keeps no selection: the browser holds it and sends item ids. What the server does keep is the tags (saved to
+`tags.parquet` on every change), the trained probes and their predictions (memory only: retrain after a restart) and the
+one running decision job.
 """
 
 import io
@@ -33,6 +33,8 @@ import store
 WEB_DIST = Path(__file__).parent / "web" / "dist"
 MAX_CATEGORIES = 30  # a color-by column keeps its most common values and lumps the rest into "(other)"
 SNIPPET = 400  # characters of a text item shown in lists and tooltips
+TOUR_DIMS = 8  # principal components a tour turns through
+MAX_SUBSET_UMAP = 20000  # a UMAP of part of a dataset is not cached, so it is bounded
 
 api = APIRouter(prefix="/api")
 
@@ -58,7 +60,7 @@ class Dataset:
         self._emb: dict[str, np.ndarray] = {}
         self._xy: dict[tuple, np.ndarray] = {}
         self.pred: dict[str, dict] = {}  # task -> {"label", "conf"} of its latest probe
-        self.probes: dict[tuple[str, str], dict] = {}  # (task, embedding) -> probe.train result
+        self.probes: dict[tuple[str, str], dict] = {}  # (task, embedding) -> probe.train result, plus its "summary"
         self.undo: list[tuple[str, pl.DataFrame]] = []  # (what was done, the tags before it), oldest first; memory only
 
     def set_tags(self, new: pl.DataFrame, what: str) -> bool:
@@ -291,18 +293,26 @@ def item_tags(ds: Dataset, ids: list[int]) -> dict[int, list[str]]:
     return out
 
 
+def item_predictions(ds: Dataset, ids: list[int]) -> dict[int, dict]:
+    """Per item, what the latest probe of each task says of it."""
+    with ds.lock:
+        pred = list(ds.pred.items())
+    return {i: {task: {"label": str(p["label"][i]), "conf": round(float(p["conf"][i]), 4)} for task, p in pred} for i in ids}
+
+
 @api.post("/datasets/{name}/items")
 def items(name: str, body: ItemsBody) -> list[dict]:
     ds = get_ds(name)
     ids = check_ids(ds, body.ids).tolist()
     rows = ds.items[ids] if ids else ds.items.clear()
-    tags, scores = item_tags(ds, ids), item_scores(ds, ids)
+    tags, scores, predictions = item_tags(ds, ids), item_scores(ds, ids), item_predictions(ds, ids)
     text = ds.meta["modality"] == "text"
     out = []
     for r in rows.to_dicts():
         i = r["id"]
         out.append({
             "id": i, "source": r.get("source"), "label": r.get("label"), "tags": tags.get(i, []), "scores": scores.get(i, {}),
+            "predictions": predictions[i],
             "text": r["value"][:SNIPPET] if text else None, "chars": len(r["value"]) if text else None,
         })  # fmt: skip
     return out
@@ -319,7 +329,7 @@ def item(name: str, item_id: int) -> dict:
     return {
         "id": item_id, "text": value[:30000] if text else None, "truncated": text and len(value) > 30000,
         "columns": {k: (None if is_nan(v) else v) for k, v in r.items()}, "tags": item_tags(ds, [item_id]).get(item_id, []),
-        "scores": item_scores(ds, [item_id]).get(item_id, {}),
+        "scores": item_scores(ds, [item_id]).get(item_id, {}), "predictions": item_predictions(ds, [item_id])[item_id],
     }  # fmt: skip
 
 
@@ -526,7 +536,7 @@ def search(name: str, body: SearchBody) -> dict:
 class ZoomBody(BaseModel):
     model: str = ""
     ids: list[int]
-    method: Literal["umap", "pca"] = "umap"
+    method: Literal["umap", "pca", "tour"] = "umap"
     n_neighbors: int = Field(30, ge=2, le=200)  # UMAP: how local the structure it keeps (clamped to the item count)
     min_dist: float = Field(0.1, ge=0, le=0.99)  # UMAP: how tightly points may pack
     seed: int = Field(0, ge=0)
@@ -534,20 +544,34 @@ class ZoomBody(BaseModel):
 
 @api.post("/datasets/{name}/zoom")
 def zoom(name: str, body: ZoomBody) -> dict:
-    """A 2-D layout fit on the given items alone (a UMAP, or the first two principal components), and the settings used.
-    Not cached: UMAP is single-threaded (seeded), roughly half a minute for 8,000 items."""
+    """A 2-D layout fit on the given items alone, and the settings used: a UMAP, the first two principal components, or
+    for a tour the scores on the top `TOUR_DIMS` of them (`pcs`, one list per component; the page turns through them).
+    A UMAP of the whole dataset is cached like the main plot's (so comparing embeddings costs one fit each); one of part
+    of it is not: UMAP is single-threaded (seeded), roughly half a minute for 8,000 items."""
     ds = get_ds(name)
     model = pick_model(ds, body.model)
     X = ds.X(model)
     rows = np.unique(check_ids(ds, body.ids))
-    if not 15 <= len(rows) <= 20000:
-        raise HTTPException(400, "a layout needs between 15 and 20,000 items")
+    everything = len(rows) == ds.n
+    if len(rows) < 15:
+        raise HTTPException(400, "a layout needs at least 15 items")
+    if body.method == "umap" and not everything and len(rows) > MAX_SUBSET_UMAP:
+        raise HTTPException(400, f"a UMAP of part of a dataset takes at most {MAX_SUBSET_UMAP:,} items")
     n_neighbors = max(2, min(body.n_neighbors, len(rows) - 1))
     t = time.perf_counter()
-    xy = projection.umap_fit(X[rows], n_neighbors, body.min_dist, body.seed) if body.method == "umap" else projection.pca(X[rows], 2)[:, :2]
+    pcs = None
+    if body.method == "umap":
+        xy = (projection.umap_2d(name, model, X, n_neighbors, body.min_dist, body.seed) if everything
+              else projection.umap_fit(X[rows], n_neighbors, body.min_dist, body.seed))  # fmt: skip
+    elif body.method == "pca":
+        xy = projection.pca(X[rows], 2)
+    else:
+        dims = min(TOUR_DIMS, X.shape[1]) // 2 * 2  # the tour swaps one screen axis at a time, which closes on an even count
+        scores = projection.pca(X[rows], dims)
+        xy, pcs = scores[:, :2], np.round(scores.T, 4).tolist()
     return {
-        "ids": rows.tolist(), "x": np.round(xy[:, 0], 4).tolist(), "y": np.round(xy[:, 1], 4).tolist(), "model": model,
-        "method": body.method, "n_neighbors": n_neighbors if body.method == "umap" else None,
+        "ids": rows.tolist(), "x": np.round(xy[:, 0], 4).tolist(), "y": np.round(xy[:, 1], 4).tolist(), "pcs": pcs,
+        "model": model, "method": body.method, "n_neighbors": n_neighbors if body.method == "umap" else None,
         "min_dist": body.min_dist if body.method == "umap" else None, "seed": body.seed,
         "seconds": round(time.perf_counter() - t, 1),
     }  # fmt: skip
@@ -586,6 +610,23 @@ class AcceptBody(BaseModel):
 def tasks(name: str) -> dict:
     ds = get_ds(name)
     return {"tasks": probe.load_tasks(name), "trained": sorted(ds.pred)}
+
+
+@api.get("/datasets/{name}/probes")
+def probes(name: str, model: str = "") -> dict:
+    """Per task, the labels it has now (`labels`) and, if it was trained on this embedding since the server started, the
+    result of that training (`results`)."""
+    ds = get_ds(name)
+    model = pick_model(ds, model)
+    with ds.lock:
+        tags, trained = ds.tags, dict(ds.probes)
+    labels, results = {}, {}
+    for task, classes in probe.load_tasks(name).items():
+        y, conflicts = probe.labels(tags, classes, ds.n)
+        labels[task] = {"counts": {c: int((y == c).sum()) for c in classes}, "unlabeled": int((y == "").sum()), "conflicts": conflicts}
+        if res := trained.get((task, model)):
+            results[task] = res["summary"]
+    return {"labels": labels, "results": results}
 
 
 @api.put("/datasets/{name}/tasks/{task}")
@@ -633,16 +674,17 @@ def train(name: str, body: TrainBody) -> dict:
     label, conf = np.array(res["classes"], dtype=object)[proba.argmax(1)], proba.max(1)
     unl = y == ""
     dist = pl.DataFrame({"predicted": label[unl].tolist()}, schema={"predicted": pl.String}).group_by("predicted").len()
-    with ds.lock:
-        ds.probes[body.task, model] = res
-        ds.pred[body.task] = {"label": label, "conf": conf, "model": model}
-    return {
+    res["summary"] = {
         "task": body.task, "model": model, "classes": [str(c) for c in res["classes"]],
         "counts": {str(k): int(v) for k, v in res["counts"].items()}, "n": res["n"], "accuracy": res["accuracy"],
         "folds": res.get("folds"), "report": res["report"].to_dicts() if res["report"] is not None else None,
         "conflicts": conflicts, "unlabeled": int(unl.sum()), "mean_confidence_unlabeled": float(conf[unl].mean()) if unl.any() else None,
         "predicted_unlabeled": dist.sort("len", descending=True).rename({"len": "items"}).to_dicts(),
     }  # fmt: skip
+    with ds.lock:
+        ds.probes[body.task, model] = res
+        ds.pred[body.task] = {"label": label, "conf": conf, "model": model}
+    return res["summary"]
 
 
 @api.post("/datasets/{name}/probe/select")

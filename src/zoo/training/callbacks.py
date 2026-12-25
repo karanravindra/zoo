@@ -6,7 +6,7 @@ import lightning as L
 import torch
 from lightning.pytorch.callbacks import Callback
 
-from zoo.train import ParamStats, Throughput
+from zoo.training.stats import ParamStats, Throughput
 
 
 class EMA(Callback):
@@ -161,7 +161,7 @@ class ThroughputMonitor(Callback):
 
 
 class ParamStatsMonitor(Callback):
-    """Logs `zoo.train.ParamStats` (gradient norm, weight norm, update ratio, gradient direction) under `stats/`.
+    """Logs `zoo.training.stats.ParamStats` (gradient norm, weight norm, update ratio, gradient direction) under `stats/`.
 
     Gradient norms are measured before Lightning's clipping, which runs after `on_before_optimizer_step`."""
 

@@ -13,7 +13,7 @@ longest matching prefix is kept (plus one free token), so the output is identica
 | Extra dependencies | none in the project env. `prepare` runs `generate.py` in its own uv env (`vllm`, Linux GPU), because current vLLM pins an older torch than the project |
 
 ```
-uv run projects/fastdocling/cli.py prepare                    # target generates DocTags for n_pages pages (vLLM)
+uv run projects/fastdocling/cli.py prepare                    # target generates DocLang for n_pages pages (vLLM)
 uv run projects/fastdocling/cli.py prepare --backend hf --n-tokens 2000000 --prompt "<doclang> [<ocr>]" --shard-size 25   # no GPU: HF on MPS, text-only, stops at ~2M response tokens
 uv run projects/fastdocling/cli.py train --drafter dflash --k 8 --n-layers 2   # train a drafter on the frozen target's hidden states
 ```
@@ -59,9 +59,11 @@ Notes:
 - vLLM's greedy output and HF's can differ in the last bits (bf16, kernels). A token that flips there costs a little acceptance, never correctness.
 
 Files:
-- `cli.py`: the entry point. `generate.py` / `generate_hf.py`: the vLLM and plain-transformers workers `prepare` launches. `config.py`: `PrepareConfig`, `TrainConfig`. `data.py`: `prepare_data`, `DistillData`.
+- `cli.py`: the one entry point. `generate.py` / `generate_hf.py`: the vLLM and plain-transformers workers `prepare` launches; `vllm_bench.py`: the worker `vllm-bench` launches (none is run by hand).
+- `config.py`: `PrepareConfig`, `TrainConfig`, `BenchConfig`, `VllmBenchConfig`. `data.py`: `DistillData`. `pages.py`: the shard format and the benchmark pages, shared with the workers. `bench.py`: the `bench` command's timing.
 - `module.py`: `LitDrafter`. `drafters/`: the interface, the registry and one file per method.
 - `sweeps/drafters.yaml`: method x `k` x `n_layers` (for `mtp`). `sweeps/eagle3.yaml`: `k` x `lr`. `sweeps/dflash.yaml`: `k` x `n_layers`.
+- `tests/`: `./test.sh fastdocling` from the repo root (CPU, no downloads).
 
 ## Benchmark
 
@@ -69,6 +71,9 @@ Files:
 uv run projects/fastdocling/cli.py bench <ckpt> [<ckpt> ...] [--tasks val chart formula code] [--n-pages 20] [--k 4]
 uv run projects/fastdocling/cli.py bench <ckpt> ... --dtype float32 --tasks val --n-pages 5   # exactness check
 ```
+
+Both benchmarks write JSON, one record per task and method or setting (`--out`, default `DATA_ROOT/fastdocling/bench.json` and
+`vllm_bench.json`); neither starts a W&B run.
 
 Batch-1 greedy decoding on the HF target with a KV cache (latency), plain decoding as the baseline and each drafter proposing `k`
 tokens per verification pass. Reports tokens per target pass, decode tokens/s, speed-up (a throughput ratio, for decode only and

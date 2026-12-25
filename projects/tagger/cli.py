@@ -4,7 +4,6 @@
   uv run projects/tagger/cli.py embed --name reviews --modality text --source reviews.jsonl
   uv run projects/tagger/cli.py project --name faces                      precompute the UMAP the site shows
   uv run --group tagger projects/tagger/cli.py serve                      the website: explore, tag, probe, run decision models
-  uv run marimo edit projects/tagger/app.py                               the older notebook version of the explorer
 
 `<command> --help` lists a command's flags. Files go to `<DATA_ROOT>/tagger/<name>/` (see store.py).
 """

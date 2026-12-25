@@ -7,7 +7,7 @@ from pathlib import Path
 import lightning as L
 import torch
 import torch.nn.functional as F
-from config import Config
+from config import ARCH_FIELDS, Config
 from cut_cross_entropy import linear_cross_entropy
 from data import load_tokenizer
 from lightning.pytorch.callbacks import Callback
@@ -18,14 +18,9 @@ from zoo.metrics.text import bits_per_byte
 from zoo.training import EMA, JointOptimizer, compile_, make_scheduler
 
 
-# Architecture and token identities, including fields that change behavior without
-# changing tensor shapes. Training/data/schedule settings deliberately may differ.
-MIDTRAIN_MUST_MATCH = (
-    "tokenizer vocab_size eot_id dim n_layers head_dim attention kv_rank rope_dim attn_gate qk_norm "
-    "block_size multiple_of ff_mult tie_embeddings untie_step input_proj rope_theta norm_eps doc_mask fast_doc_mask "
-    "delta_net_layers mhc_streams mhc_iters register_count register_every ngram_order ngram_buckets smear value_residual value_embeddings "
-    "global_layers window moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense"
-).split()
+# Token identities and the architecture, including fields that change behavior without changing tensor shapes
+# (`config.VARIANTS`). Training/data/schedule settings deliberately may differ.
+MIDTRAIN_MUST_MATCH = ("tokenizer", *ARCH_FIELDS)
 
 
 def init_midtrain(module: "LitGPT", path: Path) -> None:
@@ -107,8 +102,9 @@ class LitGPT(L.LightningModule):
                 raise SystemExit("--fp8 needs a CUDA GPU")
             length = self.cfg.block_size
             if self.cfg.register_count:
-                from registers import expanded_length
-                length = expanded_length(self.cfg, length)
+                from zoo.nn.registers import expanded_length
+
+                length = expanded_length(length, self.cfg.register_count, self.cfg.register_every)
             if self.cfg.batch_size * length % 16:
                 raise ValueError("FP8 requires batch_size * expanded sequence length to be divisible by 16")
             to_float8(self.net, self.cfg.fp8)  # before the compile

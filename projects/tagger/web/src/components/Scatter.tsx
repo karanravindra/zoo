@@ -22,6 +22,8 @@ interface Props {
   tool: Tool
   fitTick?: number
   pointSize?: number
+  /** A fixed half-width around the origin, for points that move (a tour): the plot then keeps its scale and view. */
+  extent?: number
   onSelect: (indices: number[]) => void
   onHover?: (hover: HoverInfo | null) => void
   className?: string
@@ -39,6 +41,7 @@ export function Scatter({
   tool,
   fitTick = 0,
   pointSize = 2.6,
+  extent,
   onSelect,
   onHover,
   className,
@@ -68,6 +71,10 @@ export function Scatter({
       y0 = Math.min(y0, y[i])
       y1 = Math.max(y1, y[i]) // prettier-ignore
     }
+    if (extent !== undefined) {
+      x0 = y0 = -extent
+      x1 = y1 = extent
+    }
     const span = Math.max(x1 - x0, y1 - y0) || 1
     const nx = new Float32Array(x.length)
     const ny = new Float32Array(y.length)
@@ -76,7 +83,7 @@ export function Scatter({
       ny[i] = (y[i] - y0) / span
     }
     return { nx, ny, w: (x1 - x0) / span || 1, h: (y1 - y0) / span || 1 }
-  }, [x, y])
+  }, [x, y, extent])
 
   // Which points share a palette entry, so each color is one path.
   const buckets = useMemo(() => {
@@ -225,19 +232,21 @@ export function Scatter({
     c.height = size.h * dpr
   }, [size])
 
-  // Refit when the data changes, the parent asks, or the box first gets a size (not on every resize or selection).
-  const lastFit = useRef<{ norm: unknown; tick: number }>({
-    norm: null,
+  // Refit when the data changes, the parent asks, or the box first gets a size (not on every resize or selection, nor
+  // on every frame of points that move within a fixed extent).
+  const lastFit = useRef<{ data: unknown; tick: number }>({
+    data: null,
     tick: -1,
   })
   useEffect(() => {
     if (!size.w) return
-    if (lastFit.current.norm !== norm || lastFit.current.tick !== fitTick) {
+    const data = extent ?? norm
+    if (lastFit.current.data !== data || lastFit.current.tick !== fitTick) {
       fit()
-      lastFit.current = { norm, tick: fitTick }
+      lastFit.current = { data, tick: fitTick }
     }
     schedule()
-  }, [fit, fitTick, norm, size.w, schedule])
+  }, [fit, fitTick, norm, extent, size.w, schedule])
   // The theme changes --foreground, which the overlay reads.
   useEffect(() => {
     const mo = new MutationObserver(schedule)

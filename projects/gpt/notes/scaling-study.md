@@ -1,6 +1,6 @@
 # Scaling study (2026-12-13)
 
-Aspect 64 (dim = 64·L), L=4-12 (8M-126M params), FineWeb-Edu-5B, vocab 16,384, block 2048 + doc mask, batch 16,384 tokens, AdamW (wd 0.1, β2 0.95, clip 1), EMA 0.999, no warmup, LR = 2e-3 × mult × 256/dim, one RTX 5070 Ti. Recipe: constant-LR trunk to 16 tokens/param, then a 20% linear cooldown (`sweeps/lr.sh`). 68 runs in W&B project `gpt`, ~27 GPU-hours. Per-run table of the 50 dense runs: `/mnt/ai/zoo/nvfp4/scratch/analysis/runs_summary.csv` (outside the repo). `figures.py` redraws the figures and prints the result, recipe, eval and MoE tables (`uv run --group gpt projects/gpt/notes/figures.py`).
+Aspect 64 (dim = 64·L), L=4-12 (8M-126M params), FineWeb-Edu-5B, vocab 16,384, block 2048 + doc mask, batch 16,384 tokens, AdamW (wd 0.1, β2 0.95, clip 1), EMA 0.999, no warmup, LR = 2e-3 × mult × 256/dim, one RTX 5070 Ti. Recipe: constant-LR trunk to 16 tokens/param, then a 20% linear cooldown (`sweeps/lr.sh`). 68 runs in W&B project `gpt`, ~27 GPU-hours. Per-run table of the 50 dense runs: `/mnt/ai/zoo/nvfp4/scratch/analysis/runs_summary.csv` (outside the repo). `figures.py` redraws the figures and prints the result, recipe, eval and MoE tables (`uv run --group gpt projects/gpt/cli.py figures`).
 
 | W&B group | runs | cells |
 |---|---|---|

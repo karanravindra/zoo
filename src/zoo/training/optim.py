@@ -98,7 +98,7 @@ class BatchedMuon(torch.optim.Optimizer):
     kernel per shape, against bookkeeping on every load for a persistent stacked buffer, and a step where only some parameters have gradients needs no special case.
 
     The operations are torch's, in torch's order, so the result is torch's up to how a stacked `bmm` sums compared with a single `mm` (the iteration runs in bf16 in both): on the CPU
-    it was tested on it is bit-identical, on a GPU it may differ in the last bf16 bits of the update. `projects/dit/test_optim.py` has the checks."""
+    it was tested on it is bit-identical, on a GPU it may differ in the last bf16 bits of the update. `tests/test_muon.py` has the checks."""
 
     def __init__(
         self,

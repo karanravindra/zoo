@@ -1,8 +1,9 @@
-"""A frozen copy of a `projects/gpt` model for interpretability, with the MLP of every layer exposed.
+"""A frozen `projects/gpt` model for interpretability, with the MLP of every layer exposed.
 
-Same parameter names as `gpt/model.py`'s `Llama` (dense; full causal attention, optionally limited to each token's own
-document with `eot_id`, as `doc_mask` does), so a gpt checkpoint loads as is. The block is
-pre-norm: `x += attn(attn_norm(x)); h = mlp_norm(x); x += mlp(h)`. Transcoders read `h` and write `mlp(h)`.
+Built from the same `zoo.nn` layers as `gpt/model.py`'s `Llama`, with the same parameter names, so a gpt checkpoint loads as
+is. It implements the dense model only: full causal attention, optionally limited to each token's own document with `eot_id`
+(as `doc_mask` does), with the output embedding tied or not. `load_gpt` refuses a checkpoint that uses any other option. The
+block is pre-norm: `x += attn(attn_norm(x)); h = mlp_norm(x); x += mlp(h)`. Transcoders read `h` and write `mlp(h)`.
 `forward(idx, mlp_fn=...)` replaces `mlp(h)` of layer i by `mlp_fn(i, h)`; `collect` gathers `(h, mlp(h))` per layer.
 """
 
@@ -12,54 +13,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from zoo.nn.attention import Attention
+from zoo.nn.mlp import SwiGLU
+from zoo.nn.norm import RMSNorm
+from zoo.nn.rope import rope_tables
 
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float):
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).type_as(x) * self.weight
-
-
-def rope(x: torch.Tensor, theta: float) -> torch.Tensor:
-    """Rotate-half RoPE on (B, H, T, head_dim)."""
-    t, hd = x.shape[-2], x.shape[-1]
-    freqs = 1.0 / theta ** (torch.arange(0, hd, 2, device=x.device).float() / hd)
-    ang = torch.outer(torch.arange(t, device=x.device).float(), freqs)
-    ang = torch.cat([ang, ang], -1)
-    x1, x2 = x.chunk(2, -1)
-    return x * ang.cos().type_as(x) + torch.cat([-x2, x1], -1) * ang.sin().type_as(x)
-
-
-class Attention(nn.Module):
-    def __init__(self, dim: int, n_heads: int, theta: float):
-        super().__init__()
-        self.n_heads, self.theta = n_heads, theta
-        self.wq, self.wk, self.wv, self.wo = (nn.Linear(dim, dim, bias=False) for _ in range(4))
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        b, t, d = x.shape
-        q, k, v = (w(x).view(b, t, self.n_heads, -1).transpose(1, 2) for w in (self.wq, self.wk, self.wv))
-        y = F.scaled_dot_product_attention(rope(q, self.theta), rope(k, self.theta), v, attn_mask=mask, is_causal=mask is None)
-        return self.wo(y.transpose(1, 2).reshape(b, t, d))
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, dim: int, hidden: int):
-        super().__init__()
-        self.w1, self.w3, self.w2 = nn.Linear(dim, hidden, bias=False), nn.Linear(dim, hidden, bias=False), nn.Linear(hidden, dim, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+UNSUPPORTED = {  # gpt config fields this model does not implement, each with the value that leaves the option off
+    "attention": "mha", "attn_gate": False, "qk_norm": False, "delta_net_layers": "", "mhc_streams": 0, "register_count": 0, "ngram_order": 0, "smear": False,
+    "value_residual": False, "value_embeddings": False, "moe_experts": 0, "global_layers": "", "input_proj": False, "untie_step": 0,
+}
 
 
 class Block(nn.Module):
-    def __init__(self, dim: int, hidden: int, n_heads: int, theta: float, eps: float):
+    def __init__(self, dim: int, hidden: int, n_heads: int, eps: float):
         super().__init__()
-        self.attn_norm, self.attn = RMSNorm(dim, eps), Attention(dim, n_heads, theta)
+        self.attn_norm, self.attn = RMSNorm(dim, eps), Attention(dim, n_heads, eps=eps)
         self.mlp_norm, self.mlp = RMSNorm(dim, eps), SwiGLU(dim, hidden)
 
 
@@ -67,22 +35,23 @@ class GPT(nn.Module):
     def __init__(self, dim: int, n_layers: int, vocab_size: int, hidden: int, n_heads: int, theta: float = 10_000.0, eps: float = 1e-5, tie: bool = True, eot_id: int | None = None):
         super().__init__()
         self.eot_id = eot_id  # set: attention stays inside a document (an end-of-text token opens the next one)
-        self.dim, self.n_layers, self.vocab_size = dim, n_layers, vocab_size
+        self.dim, self.n_layers, self.vocab_size, self.theta = dim, n_layers, vocab_size, theta
         self.tok_emb = nn.Embedding(vocab_size, dim)
         self.lm_head = None if tie else nn.Linear(dim, vocab_size, bias=False)
-        self.blocks = nn.ModuleList(Block(dim, hidden, n_heads, theta, eps) for _ in range(n_layers))
+        self.blocks = nn.ModuleList(Block(dim, hidden, n_heads, eps) for _ in range(n_layers))
         self.norm = RMSNorm(dim, eps)
 
     def forward(self, idx: torch.Tensor, mlp_fn=None, collect: list | None = None) -> torch.Tensor:
         """Normed final hidden states (B, T, dim)."""
         x = self.tok_emb(idx)
         mask = None
-        if self.eot_id is not None:
+        if self.eot_id is not None:  # a dense mask on every device: the model runs uncompiled, where the BlockMask of `zoo.nn.masks` (FlexAttention) is slow
             doc, t = (idx == self.eot_id).cumsum(1), idx.shape[1]
             causal = torch.ones(t, t, dtype=torch.bool, device=idx.device).tril()
             mask = (causal & (doc[:, :, None] == doc[:, None, :]))[:, None]
+        cos, sin = (t.to(idx.device) for t in rope_tables(self.blocks[0].attn.head_dim, idx.shape[1], self.theta))  # computed on the CPU, as gpt's are
         for i, blk in enumerate(self.blocks):
-            x = x + blk.attn(blk.attn_norm(x), mask)
+            x = x + blk.attn(blk.attn_norm(x), cos, sin, mask=mask)
             h = blk.mlp_norm(x)
             y = blk.mlp(h) if mlp_fn is None else mlp_fn(i, h)
             if collect is not None:
@@ -98,8 +67,9 @@ def load_gpt(path: str, ema: bool = True) -> tuple[GPT, dict]:
     """(frozen eval-mode GPT, the run's config dict) from a Lightning checkpoint of `projects/gpt`."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
     cfg = ck["hyper_parameters"]["cfg"]
-    if cfg.get("moe_experts") or cfg.get("global_layers") or cfg.get("input_proj"):
-        raise SystemExit("interp supports dense full-attention GPTs without input_proj (no MoE, global_layers)")
+    used = [f"{name}={cfg[name]!r}" for name, off in UNSUPPORTED.items() if cfg.get(name, off) != off]  # a field the checkpoint predates was off
+    if used:
+        raise SystemExit(f"interp supports dense full-attention GPTs only; {path} uses {', '.join(used)}")
     sd = {k.removeprefix("net."): v for k, v in ck["state_dict"].items()}
     if ema and "EMA" in ck.get("callbacks", {}):  # the shadow holds the parameters in state_dict order, then the buffers
         shadow = ck["callbacks"]["EMA"]["shadow"]

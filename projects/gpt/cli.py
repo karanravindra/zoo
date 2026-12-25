@@ -18,6 +18,16 @@
   uv run projects/gpt/cli.py baseline --synth DIR [--model gpt2] [--limit N]  score a GPT-2-style Hugging Face causal LM (GPT-2 by default) on the text tasks, for comparison
   uv run projects/gpt/cli.py synth [--n 500] [--out DIR]       build the synthetic evaluation sets from a source's validation split, print a few items of each
   uv run --group gpt projects/gpt/cli.py workspace [--views ...]  build (or rebuild in place) the W&B saved views: training, evals, lr, tokens, moe
+  uv run projects/gpt/cli.py diagnostic --ckpt <checkpoint>    offline development diagnostics of one checkpoint
+  uv run projects/gpt/cli.py import-sources --manifest FILE    import audited local JSONL sources as raw corpora
+  uv run projects/gpt/cli.py context-documents --output FILE   write the small synthetic prose pilot as JSONL
+  uv run projects/gpt/cli.py corpus-build --spec FILE --out FILE             freeze the identity of an encoded corpus
+  uv run projects/gpt/cli.py corpus-verify --manifest FILE --spec FILE --mix ...  check a corpus and its one-pass capacity
+  uv run projects/gpt/cli.py backfill-pretrain --run-ids ID... [--apply]     fill in the config.json of old pretrain runs
+  uv run --group gpt projects/gpt/cli.py profile [--run]       time synthetic training steps (JSON on stdout, no W&B)
+  uv run --group gpt projects/gpt/cli.py benchmark [--run]     a sweep of `profile` over batch sizes (JSONL report, no W&B)
+  uv run projects/gpt/cli.py swa-perf --run-id ID              sliding-window attention study timings (perf.json, no W&B)
+  uv run --group gpt projects/gpt/cli.py figures               redraw the figures of notes/scaling-study.md
 
 `<command> --help` lists a command's flags. SFT takes the base stage's checkpoint (`--base-ckpt`).
 A run is a W&B run in the `gpt` project (group `pretrain`, `sft`, or `grpo`),
@@ -35,12 +45,21 @@ from typing import Annotated
 import numpy as np
 import torch
 import tyro
+from bench.benchmark_training import Sweep
+from bench.options import ProfileConfig
+from bench.swa_perf import Args as SWAPerfConfig
 from config import (
-    BaselineConfig, ChatConfig, ChatEvalConfig, Config, DescribeConfig, DiagnosticConfig, DownloadConfig, EncodeConfig, EvalConfig, GRPOConfig, PrepareEvalsConfig,
-    PrepareSFTConfig, ReaderEvalConfig, ReaderSFTConfig, SampleConfig, SFTConfig, SynthConfig, TokenizerConfig, WorkspaceConfig,
+    ARCH_FIELDS, BaselineConfig, ChatConfig, ChatEvalConfig, Config, DescribeConfig, DiagnosticConfig, DownloadConfig, EncodeConfig, EvalConfig, GRPOConfig, PrepareEvalsConfig,
+    PrepareSFTConfig, ReaderEvalConfig, ReaderSFTConfig, SampleConfig, SFTConfig, SynthConfig, TokenizerConfig, WorkspaceConfig, flops_note,
 )
 from data import consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
 from model import Llama
+from notes.options import Figures
+from prep.backfill_pretrain import Command as BackfillPretrainConfig
+from prep.context_documents import Config as ContextDocumentsConfig
+from prep.corpus_manifest import Build as CorpusBuildConfig
+from prep.corpus_manifest import Verify as CorpusVerifyConfig
+from prep.prepare import ImportSources
 
 from zoo.data.text import Shards
 from zoo.utils.device import get_device, seed_everything
@@ -49,21 +68,16 @@ PROJECT = "gpt"
 
 
 RESUME_MUST_MATCH = (
-    "dim n_layers aspect head_dim attention kv_rank rope_dim attn_gate qk_norm block_size multiple_of ff_mult tie_embeddings untie_step input_proj rope_theta norm_eps doc_mask fast_doc_mask global_layers window "
-    "delta_net_layers mhc_streams mhc_iters register_count register_every ngram_order ngram_buckets smear value_residual value_embeddings "
-    "moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense moe_aux "
-    "fp8 tokenizer vocab_size mix global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema fast_ema seed midtrain corpus_manifest corpus_sha256"
-).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the mix, so the same windows in the same plan)
+    *(f for f in ARCH_FIELDS if f != "eot_id"),  # the model (`config.VARIANTS`); the end-of-text id comes with the corpus
+    *"aspect moe_aux fp8 tokenizer mix global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema fast_ema seed midtrain corpus_manifest corpus_sha256".split(),
+)  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the mix, so the same windows in the same plan)
 
 
 def resume_mismatches(old: dict, cfg: Config) -> list[str]:
     """The `RESUME_MUST_MATCH` flags whose value differs from the checkpoint's config `old`. A flag the checkpoint predates
     counts as its default, so a checkpoint made before `--moe-experts` existed is a dense model."""
     default = lambda f: Config.__dataclass_fields__[f].default
-    fields = [*RESUME_MUST_MATCH]
-    if "persistent_prefix" in Config.__dataclass_fields__:
-        fields.append("persistent_prefix")
-    return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in fields if old.get(f, default(f)) != getattr(cfg, f)]
+    return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f, default(f)) != getattr(cfg, f)]
 
 
 def mix_window_count(lengths: dict[str, int], weights: dict[str, float]) -> int:
@@ -128,7 +142,7 @@ def pretrain(cfg: Config) -> None:
         if wanted > cfg.max_steps + cfg.val_every:
             print(f"WARNING: {f'max_flops {cfg.max_flops:.1e}' if cfg.max_flops else f'tokens_per_param {cfg.tokens_per_param:g}'} needs {wanted:,} steps but one pass over the {train_tokens:,}-token mix is {cfg.max_steps:,}: capped, because more would repeat data (download more text, or mix in fewer sources, for a longer run)")
     if cfg.corpus_manifest:
-        from corpus_manifest import verify_corpus
+        from prep.corpus_manifest import verify_corpus
 
         roots = {name: corpus_root(cfg, name) for name in set(weights) | set(cfg.val_names)}
         verify_corpus(cfg, roots, parent_ckpt=Path(cfg.midtrain) if cfg.midtrain else None)
@@ -152,8 +166,8 @@ def pretrain(cfg: Config) -> None:
     if cfg.moe_experts:
         print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens / cfg.n_params_active:.1f} per parameter = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
-    if cfg.delta_layers or cfg.mhc_streams or cfg.ngram_order or cfg.smear or cfg.value_residual or cfg.value_embeddings or cfg.register_count:
-        print("FLOPs are approximate: DeltaNet recurrence and mHC, n-gram, smear, value-residual and value-embedding operations are omitted.")
+    if note := flops_note(cfg):
+        print(note)
     val_steps = [s for s in cfg.val_steps if ckpt is None or s > ckpt["global_step"]]
     print(f"{len(val_steps)} validations: every {cfg.val_every} steps at first, then {cfg.val_growth:.0%} further apart each time" + (f", the last at step {val_steps[-1]:,}" if val_steps else ""))
     del ckpt  # Lightning loads it again for fit; do not retain a second optimizer/model copy in RAM
@@ -198,7 +212,7 @@ def sample(cfg: SampleConfig) -> None:
 
 
 def synth(cfg: SynthConfig) -> None:
-    import synth as syn
+    from evaluation import synth as syn
 
     root = tokens_dir(cfg.tokenizer, cfg.vocab_size, cfg.source)
     tok = load_tokenizer(Config(tokenizer=cfg.tokenizer, vocab_size=cfg.vocab_size, mix=cfg.source))
@@ -230,8 +244,8 @@ def describe(cfg: DescribeConfig) -> None:
         print(f"  MoE layers {sorted(i + 1 for i in cfg.moe_layers)}: {cfg.moe_shared} shared + {cfg.moe_experts} routed experts of hidden size {cfg.moe_hidden} (top {cfg.moe_top_k}), {cfg.moe_impl} dispatch; the other layers are dense")
         print(f"  {cfg.n_params_active / 1e6:.2f}M of the parameters are active per token")
     print(f"  {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), {cfg.train_flops_per_token:.3e} training FLOPs per token")
-    if cfg.delta_layers or cfg.mhc_streams or cfg.ngram_order or cfg.smear or cfg.value_residual or cfg.value_embeddings or cfg.register_count:
-        print("  FLOPs are approximate: DeltaNet recurrence and mHC, n-gram, smear, value-residual and value-embedding operations are omitted.")
+    if note := flops_note(cfg):
+        print(f"  {note}")
     summary(Llama(cfg).eval(), input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=3)
 
 
@@ -255,23 +269,32 @@ Command = (
     | Annotated[SynthConfig, tyro.conf.subcommand("synth")]
     | Annotated[BaselineConfig, tyro.conf.subcommand("baseline")]
     | Annotated[WorkspaceConfig, tyro.conf.subcommand("workspace")]
+    | Annotated[ImportSources, tyro.conf.subcommand("import-sources")]
+    | Annotated[ContextDocumentsConfig, tyro.conf.subcommand("context-documents")]
+    | Annotated[CorpusBuildConfig, tyro.conf.subcommand("corpus-build")]
+    | Annotated[CorpusVerifyConfig, tyro.conf.subcommand("corpus-verify")]
+    | Annotated[BackfillPretrainConfig, tyro.conf.subcommand("backfill-pretrain")]
+    | Annotated[ProfileConfig, tyro.conf.subcommand("profile")]
+    | Annotated[Sweep, tyro.conf.subcommand("benchmark")]
+    | Annotated[SWAPerfConfig, tyro.conf.subcommand("swa-perf")]
+    | Annotated[Figures, tyro.conf.subcommand("figures")]
 )
 
 
 def main(cmd: Command) -> None:
     match cmd:
         case DownloadConfig():
-            from prepare import download_source
+            from prep.prepare import download_source
 
             download_source(cmd)
             sys.stdout.flush()
             os._exit(0)  # the stream is abandoned half read, and pyarrow's prefetch threads crash the interpreter's normal shutdown (exit code 134) after the files are written
         case TokenizerConfig():
-            from prepare import train_tokenizers
+            from prep.prepare import train_tokenizers
 
             train_tokenizers(cmd)
         case EncodeConfig():
-            from prepare import encode_source
+            from prep.prepare import encode_source
 
             encode_source(cmd)
         case DescribeConfig():  # before Config: a subclass
@@ -279,31 +302,31 @@ def main(cmd: Command) -> None:
         case Config():
             pretrain(cmd)
         case PrepareSFTConfig():
-            from sft_data import prepare_sft
+            from posttrain.sft_data import prepare_sft
 
             prepare_sft(cmd)
         case SFTConfig():
-            from sft import train_sft
+            from posttrain.sft import train_sft
 
             train_sft(cmd)
         case ReaderEvalConfig():
-            from reader_eval import run_reader_eval
+            from posttrain.reader_eval import run_reader_eval
 
             run_reader_eval(cmd)
         case GRPOConfig():
-            from grpo import train_grpo
+            from posttrain.grpo import train_grpo
 
             train_grpo(cmd)
         case ChatConfig():
-            from chat import run_chat
+            from posttrain.chat import run_chat
 
             run_chat(cmd)
         case ChatEvalConfig():
-            from chat_eval import run_chat_eval
+            from posttrain.chat_eval import run_chat_eval
 
             run_chat_eval(cmd)
         case DiagnosticConfig():
-            from diagnostics import run_diagnostics
+            from evaluation.diagnostics import run_diagnostics
 
             run_diagnostics(cmd)
         case SampleConfig():
@@ -311,21 +334,53 @@ def main(cmd: Command) -> None:
         case SynthConfig():
             synth(cmd)
         case BaselineConfig():
-            from baseline import run_baseline
+            from evaluation.baseline import run_baseline
 
             run_baseline(cmd)
         case PrepareEvalsConfig():
-            from evals import prepare_evals
+            from evaluation.evals import prepare_evals
 
             prepare_evals(cmd)
         case EvalConfig():
-            from evals import run_eval
+            from evaluation.evals import run_eval
 
             run_eval(cmd)
         case WorkspaceConfig():
-            from workspace import run_workspace
+            from tools.workspace import run_workspace
 
             run_workspace(cmd)
+        case ImportSources():
+            from prep.prepare import import_sources
+
+            import_sources(cmd)
+        case ContextDocumentsConfig():
+            from prep.context_documents import main as write_context_documents
+
+            write_context_documents(cmd)
+        case CorpusBuildConfig() | CorpusVerifyConfig():
+            from prep.corpus_manifest import main as corpus_manifest
+
+            corpus_manifest(cmd)
+        case BackfillPretrainConfig():
+            from prep.backfill_pretrain import backfill
+
+            backfill(cmd.root, cmd.run_ids, cmd.apply)
+        case ProfileConfig():
+            from bench.profile_training import main as profile
+
+            profile(cmd)
+        case Sweep():
+            from bench.benchmark_training import main as benchmark
+
+            benchmark(cmd)
+        case SWAPerfConfig():
+            from bench.swa_perf import main as swa_perf
+
+            swa_perf(cmd)
+        case Figures():
+            from notes.figures import main as figures
+
+            figures(cmd)
 
 
 if __name__ == "__main__":

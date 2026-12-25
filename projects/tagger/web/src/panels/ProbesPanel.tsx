@@ -30,7 +30,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { api, type ProbeResult } from "@/lib/api"
+import { api, type ProbesData } from "@/lib/api"
 import { fmtNumber, fmtPercent } from "@/lib/format"
 import { useApp } from "@/store"
 
@@ -56,7 +56,13 @@ export function ProbesPanel() {
   } = useApp()
   const [tasks, setTasks] = useState<Record<string, string[]>>({})
   const [task, setTask] = usePersisted(`probes.task:${name}`, "")
-  const [results, setResults] = useState<Record<string, ProbeResult>>({})
+  // The labels as they are now and the trained results, both from the server, so they are still here after a look at
+  // another tab.
+  const [probes, setProbes] = useState<{
+    model: string
+    data: ProbesData
+  } | null>(null)
+  const [trainedTick, setTrainedTick] = useState(0)
   const [taskName, setTaskName] = useState("")
   const [picked, setPicked] = useState<string[]>([])
   const [C, setC] = usePersisted("probes.C", "10")
@@ -84,7 +90,21 @@ export function ProbesPanel() {
       .catch((e) => fail("Could not load the tasks", e))
   }, [name, fail, setTask])
 
-  const result = results[task]
+  useEffect(() => {
+    if (!model) return
+    let live = true
+    api
+      .probes(name, model)
+      .then((data) => live && setProbes({ model, data }))
+      .catch((e) => live && fail("Could not load the probes", e))
+    return () => {
+      live = false
+    }
+  }, [name, model, tags, tasks, trainedTick, fail])
+
+  const current = probes?.model === model ? probes.data : null
+  const result = current?.results[task]
+  const labels = current?.labels[task]
   const cls =
     result && result.classes.includes(clsPick)
       ? clsPick
@@ -97,9 +117,6 @@ export function ProbesPanel() {
     try {
       setTasks(await api.saveTask(name, t, picked))
       setTask(t)
-      setResults((r) =>
-        Object.fromEntries(Object.entries(r).filter(([k]) => k !== t))
-      )
       setTaskName("")
       setPicked([])
     } catch (e) {
@@ -107,15 +124,27 @@ export function ProbesPanel() {
     }
   }
 
-  const train = async () => {
+  const train = async (names: string[]) => {
     setBusy(true)
+    const trained: string[] = []
+    for (const t of names) {
+      try {
+        await api.train(name, { task: t, model, C: Number(C), balanced })
+        trained.push(t)
+      } catch (e) {
+        fail(`Could not train ${t}`, e) // the other tasks still train
+      }
+    }
+    setTrainedTick((v) => v + 1)
     try {
-      const res = await api.train(name, { task, model, C: Number(C), balanced })
-      setResults((r) => ({ ...r, [task]: res }))
-      await refreshMeta() // the prediction columns now exist
-      if (colorKey.endsWith(`:${task}`)) refreshColor()
+      if (trained.length) {
+        await refreshMeta() // the prediction columns now exist
+        if (trained.some((t) => colorKey.endsWith(`:${t}`))) refreshColor()
+        if (names.length > 1)
+          notify("success", `Trained ${trained.length} tasks`)
+      }
     } catch (e) {
-      fail("Could not train", e)
+      fail("Could not refresh after training", e)
     } finally {
       setBusy(false)
     }
@@ -261,7 +290,7 @@ export function ProbesPanel() {
               {tasks[task]?.map((c) => (
                 <Badge key={c} variant="secondary">
                   {c}
-                  {result ? ` · ${result.counts[c] ?? 0}` : ""}
+                  {labels ? ` · ${labels.counts[c] ?? 0}` : ""}
                 </Badge>
               ))}
               <Button
@@ -277,8 +306,19 @@ export function ProbesPanel() {
               </Button>
             </div>
           )}
-          <div className="flex gap-1.5">
-            <Button onClick={train} disabled={busy || !task || !model}>
+          {labels && (
+            <p className="-mt-2 text-xs text-muted-foreground tabular-nums">
+              {labels.unlabeled.toLocaleString()} unlabeled
+              {labels.conflicts > 0 &&
+                `; ${labels.conflicts.toLocaleString()} carry several of its tags and are left out`}
+              .
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            <Button
+              onClick={() => train([task])}
+              disabled={busy || !task || !model}
+            >
               {busy ? (
                 <Spinner data-icon="inline-start" />
               ) : (
@@ -286,6 +326,15 @@ export function ProbesPanel() {
               )}
               Train
             </Button>
+            {taskList.length > 1 && (
+              <Button
+                variant="outline"
+                onClick={() => train(taskList)}
+                disabled={busy || !model}
+              >
+                Train all
+              </Button>
+            )}
             {result && (
               <Button
                 variant="outline"

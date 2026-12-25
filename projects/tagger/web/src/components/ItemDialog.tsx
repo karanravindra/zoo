@@ -11,7 +11,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, type ItemDetail } from "@/lib/api"
-import { scoreChips } from "@/lib/format"
+import { predictionChips, scoreChips } from "@/lib/format"
 import { useApp } from "@/store"
 
 /** The whole of one item: the full text or the picture, its columns, tags and decision scores. */
@@ -55,7 +55,10 @@ export function ItemDialog({
                   {t}
                 </Badge>
               ))}
-              {scoreChips(detail.scores).map((c) => (
+              {[
+                ...predictionChips(detail.predictions),
+                ...scoreChips(detail.scores),
+              ].map((c) => (
                 <Badge key={c.key} variant="outline">
                   {c.text}
                 </Badge>

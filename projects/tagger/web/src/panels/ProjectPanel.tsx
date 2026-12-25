@@ -46,8 +46,8 @@ const NO_FILTER: FilterState = {
 const number = (s: string) =>
   s.trim() === "" || Number.isNaN(Number(s)) ? null : Number(s)
 
-/** Two ways to see the same data differently: filter it down to a selection, and fit layouts (UMAP or PCA, with chosen
- * settings) of the selection, of an earlier layout's items, or of everything. Every filter makes a selection, and every
+/** Two ways to see the same data differently: filter it down to a selection, and fit layouts (UMAP, PCA or a tour,
+ * with chosen settings) of the selection, of an earlier layout's items, or of everything. Every filter makes a selection, and every
  * layout is fit on a list of ids, so the two chain: filter, fit, select inside the layout, fit again. */
 const isCombine = oneOf("replace", "add", "subtract", "within")
 
@@ -122,10 +122,10 @@ export function ProjectPanel() {
     <div className="flex flex-col gap-4">
       <p className="text-xs text-muted-foreground">
         See the same data from other angles. Filter by a column to make a
-        selection, then fit a layout of it: UMAP or PCA, on a chosen embedding,
-        with settings you set. Layouts stay as tabs under the plot, so you can
-        flip between them to compare; select inside one and fit again to go
-        deeper.
+        selection, then fit a layout of it: UMAP, PCA or a tour, on a chosen
+        embedding, with settings you set. Layouts stay as tabs under the plot,
+        so you can flip between them to compare; select inside one and fit again
+        to go deeper.
       </p>
 
       <Card size="sm">
@@ -298,10 +298,12 @@ export function ProjectPanel() {
             >
               <ToggleGroupItem value="umap">UMAP</ToggleGroupItem>
               <ToggleGroupItem value="pca">PCA</ToggleGroupItem>
+              <ToggleGroupItem value="tour">Tour</ToggleGroupItem>
             </ToggleGroup>
             <FieldDescription>
               UMAP keeps who is near whom; PCA is the straight-line view of the
-              biggest differences, and instant.
+              biggest differences; a tour turns through the top 8 principal
+              components, two at a time.
             </FieldDescription>
           </Field>
 
@@ -398,8 +400,8 @@ export function ProjectPanel() {
               {scopeCount < MIN_ITEMS
                 ? `Needs at least ${MIN_ITEMS} items.`
                 : projection.method === "umap"
-                  ? "UMAP runs on one thread: about half a minute for 8,000 items on this Mac, less for fewer."
-                  : "PCA is instant."}
+                  ? "UMAP runs on one thread: about half a minute for 8,000 items on this Mac, less for fewer. One of everything is cached."
+                  : "Instant."}
             </span>
           </div>
           <p className="text-xs text-muted-foreground">
