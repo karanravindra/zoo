@@ -51,7 +51,7 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class Attention(nn.Module):
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, layer: int = 0):
         super().__init__()
         assert cfg.dim % cfg.n_heads == 0
         self.n_heads, self.head_dim = cfg.n_heads, cfg.dim // cfg.n_heads
@@ -59,14 +59,27 @@ class Attention(nn.Module):
         self.wk = nn.Linear(cfg.dim, cfg.dim, bias=False)
         self.wv = nn.Linear(cfg.dim, cfg.dim, bias=False)
         self.wo = nn.Linear(cfg.dim, cfg.dim, bias=False)
+        self.qk_norm, self.eps = getattr(cfg, "qk_norm", False), cfg.norm_eps
+        self.gate = nn.Linear(cfg.dim, cfg.n_heads, bias=False) if getattr(cfg, "attn_gate", False) else None
+        self.value_gate = nn.Parameter(torch.zeros(cfg.n_heads)) if getattr(cfg, "value_residual", False) and layer else None
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict | None = None, mask: BlockMask | torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict | None = None, mask: BlockMask | torch.Tensor | None = None, first_v=None, return_value=False, value_embedding=None) -> torch.Tensor:
         """Plain causal attention; with a `mask` (the document mask) FlexAttention, or dense SDPA off CUDA; with a
         `cache` (generation only) this layer's rotated keys and values so far are kept in it and the new queries
         attend over them."""
         b, t, _ = x.shape
         q, k, v = (w(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2) for w in (self.wq, self.wk, self.wv))
+        if self.value_gate is not None:
+            gate = self.value_gate.sigmoid().to(v.dtype)[None, :, None, None]
+            v = (1 - gate) * v + gate * first_v
+        if value_embedding is not None:
+            v = v + value_embedding.to(v.dtype)
+        original_v = v
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if self.qk_norm:
+            from mla import normalize
+
+            q, k = normalize(q, self.eps), normalize(k, self.eps)
         primed = cache is not None and "k" in cache
         if cache is not None:
             if primed:
@@ -82,7 +95,10 @@ class Attention(nn.Module):
             from torch.nn.attention.flex_attention import flex_attention
 
             y = flex_attention(q, k, v, block_mask=mask)
-        return self.wo(y.transpose(1, 2).reshape(b, t, -1))
+        if self.gate is not None:
+            y = y * self.gate(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+        out = self.wo(y.transpose(1, 2).reshape(b, t, -1))
+        return (out, original_v) if return_value else out
 
 
 class SwiGLU(nn.Module):
@@ -224,13 +240,49 @@ class Block(nn.Module):
     def __init__(self, cfg: Config, layer: int = 0):
         super().__init__()
         self.attn_norm = RMSNorm(cfg.dim, cfg.norm_eps)
-        self.attn = Attention(cfg)
+        self.delta = layer in getattr(cfg, "delta_layers", frozenset())
+        self.value_residual = getattr(cfg, "value_residual", False)
+        if self.delta:
+            from deltanet import GatedDeltaNet
+
+            self.attn = GatedDeltaNet(cfg)
+        elif getattr(cfg, "attention", "mha") == "mla":
+            from mla import MLA
+
+            self.attn = MLA(cfg)
+        else:
+            self.attn = Attention(cfg, layer)
         self.mlp_norm = RMSNorm(cfg.dim, cfg.norm_eps)
         self.mlp = MoE(cfg) if layer in cfg.moe_layers else SwiGLU(cfg)
+        if getattr(cfg, "mhc_streams", 0):
+            from mhc import HyperConnection
 
-    def forward(self, x, cos, sin, cache=None, mask=None, stats=None) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin, cache, mask)
-        return x + self.mlp(self.mlp_norm(x), stats)
+            self.attn_mhc = HyperConnection(cfg)
+            self.mlp_mhc = HyperConnection(cfg)
+        else:
+            self.attn_mhc = self.mlp_mhc = None
+
+    def forward(self, x, cos, sin, cache=None, mask=None, stats=None, reset=None, first_v=None, value_embedding=None, idx=None, layer=0) -> torch.Tensor:
+        branch, routing = self.attn_mhc.read(x) if self.attn_mhc is not None else (x, None)
+        branch = self.attn_norm(branch)
+        if self.delta:
+            out = self.attn(branch, reset=reset, cache=cache)
+        elif self.value_residual or value_embedding is not None:
+            embedded = value_embedding(idx, branch, layer) if value_embedding is not None else None
+            result = self.attn(branch, cos, sin, cache, mask, first_v=first_v, return_value=self.value_residual, value_embedding=embedded)
+            if self.value_residual:
+                out, value = result
+            else:
+                out = result
+            if self.value_residual and first_v is None:
+                first_v = value
+        else:
+            out = self.attn(branch, cos, sin, cache, mask)
+        x = self.attn_mhc.write(x, out, routing) if self.attn_mhc is not None else x + out
+        branch, routing = self.mlp_mhc.read(x) if self.mlp_mhc is not None else (x, None)
+        out = self.mlp(self.mlp_norm(branch), stats)
+        x = self.mlp_mhc.write(x, out, routing) if self.mlp_mhc is not None else x + out
+        return (x, first_v) if self.value_residual else x
 
 
 class Llama(nn.Module):
@@ -238,14 +290,45 @@ class Llama(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.ngram = None
+        if getattr(cfg, "ngram_order", 0) or getattr(cfg, "smear", False):
+            from ngram import NgramEmbedding
+
+            self.ngram = NgramEmbedding(cfg)
+        self.registers = None
+        if getattr(cfg, "register_count", 0):
+            from registers import Registers
+
+            self.registers = Registers(cfg)
+        self.value_embeddings = None
+        if getattr(cfg, "value_embeddings", False):
+            from value_embeddings import ValueEmbeddings
+
+            self.value_embeddings = ValueEmbeddings(cfg)
         self.in_proj = nn.Linear(cfg.dim, cfg.dim, bias=False) if cfg.input_proj else None
-        self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+        self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False) if not cfg.tie_embeddings or cfg.untie_step else None
+        self.classifier_untied = not cfg.tie_embeddings
         self.blocks = nn.ModuleList(Block(cfg, i) for i in range(cfg.n_layers))
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
-        cos, sin = rope_tables(cfg.dim // cfg.n_heads, cfg.block_size, cfg.rope_theta)
+        rope_dim = cfg.rope_dim if getattr(cfg, "attention", "mha") == "mla" else cfg.dim // cfg.n_heads
+        if self.registers is not None:
+            from registers import expanded_length
+
+            rope_length = expanded_length(cfg, cfg.block_size)
+        else:
+            rope_length = cfg.block_size
+        cos, sin = rope_tables(rope_dim, rope_length, cfg.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
-        self.apply(self._init)
+        # Variant modules own their initializers (notably zero routing/value gates).
+        skip = ["ngram", "registers", "value_embeddings"]
+        for i, block in enumerate(self.blocks):
+            skip.extend((f"blocks.{i}.attn_mhc", f"blocks.{i}.mlp_mhc"))
+            if block.delta:
+                skip.append(f"blocks.{i}.attn")
+        for name, module in self.named_modules():
+            if not any(name == prefix or name.startswith(prefix + ".") for prefix in skip):
+                self._init(module)
         for name, p in self.named_parameters():  # GPT-2 style: scale the residual-branch outputs by depth
             if name.endswith(("wo.weight", "w2.weight", "experts.w2")):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * cfg.n_layers))
@@ -258,12 +341,12 @@ class Llama(nn.Module):
     @property
     def classifier_weight(self) -> torch.Tensor:
         """(vocab, dim) output projection: the input embedding when tied, else its own `lm_head`."""
-        return self.tok_emb.weight if self.lm_head is None else self.lm_head.weight
+        return self.lm_head.weight if self.classifier_untied else self.tok_emb.weight
 
     def logits(self, h: torch.Tensor) -> torch.Tensor:
         return F.linear(h, self.classifier_weight)
 
-    def causal_mask(self, idx: torch.Tensor, window: int = 0, docs: bool = False) -> BlockMask | torch.Tensor:
+    def causal_mask(self, idx: torch.Tensor, window: int = 0, docs: bool = False, prefix: int = 0) -> BlockMask | torch.Tensor:
         """Causal attention, optionally limited to the last `window` tokens and/or to the token's own document: a
         FlexAttention BlockMask on CUDA, the same mask as a dense boolean (B, 1, T, T) tensor elsewhere (FlexAttention
         is only fast compiled, and has no CPU backward).
@@ -271,15 +354,21 @@ class Llama(nn.Module):
         With `docs`: an end-of-text token closes a document as a target, but as an input it starts the next one (that is
         how generation begins), so it opens the new document here. Tokens before the first end-of-text of a window form
         a document whose beginning is out of view. Built inside `forward`, so under `compile` it is part of the graph."""
-        doc = (idx == self.cfg.eot_id).cumsum(1) if docs else None
+        doc = (idx == self.cfg.eot_id).cumsum(1) if docs or prefix else None
 
         def mask_mod(b, h, q_idx, kv_idx):
             keep = q_idx >= kv_idx
-            if window:
-                keep = keep & (q_idx - kv_idx < window)
             if doc is not None:
-                keep = keep & (doc[b, q_idx] == doc[b, kv_idx])
-            return keep
+                q_doc = doc[b, q_idx.clamp(max=idx.shape[1] - 1)]
+                kv_doc = doc[b, kv_idx.clamp(max=idx.shape[1] - 1)]
+            if window:
+                in_window = q_idx - kv_idx < window
+                if prefix:
+                    in_window = in_window | ((kv_idx < prefix) & (q_doc == kv_doc))
+                keep = keep & in_window
+            if docs:
+                keep = keep & (q_doc == kv_doc)
+            return keep & (q_idx < idx.shape[1]) & (kv_idx < idx.shape[1])
 
         b, t = idx.shape
         if idx.device.type == "cuda":
@@ -301,11 +390,36 @@ class Llama(nn.Module):
         The cached length plus T must stay <= block_size. Document boundaries and the window apply with or without a cache."""
         t = idx.shape[1]
         pos = cache[0].get("pos", 0) if cache else 0
+        if cache is not None and pos and (self.registers is not None or t > 1):
+            full = torch.cat((cache[0]["text"], idx), dim=1)
+            for entry in cache:
+                entry.clear()
+            result = self.forward(full, cache, moe_stats)
+            if moe_stats:
+                return result[0][:, -t:], *result[1:]
+            return result[:, -t:]
+        if cache is not None:
+            cache[0]["text"] = torch.cat((cache[0]["text"], idx), dim=1) if pos else idx
+        x = self.tok_emb(idx)
+        if self.in_proj is not None:
+            x = self.in_proj(x)
+        if self.ngram is not None:
+            x = self.ngram(x, idx, cache[0] if cache is not None else None)
+        readout = None
+        if self.registers is not None:
+            x, idx, readout = self.registers(x, idx, cache[0] if cache is not None else None)
+        t = idx.shape[1]
         docs, local, window = self.cfg.doc_mask, self.cfg.window_layers, self.cfg.window
+        prefix = self.cfg.register_count if getattr(self.cfg, "persistent_prefix", False) else 0
         mask = local_mask = None  # for the global layers (None: plain causal flash attention) and for the windowed ones
         if not pos:
-            mask = self.causal_mask(idx, docs=True) if docs else None
-            local_mask = self.causal_mask(idx, window, docs) if local else None
+            if getattr(self.cfg, "fast_doc_mask", False) and docs and idx.device.type == "cuda":
+                from attention_mask import build_masks
+
+                mask, local_mask = build_masks(idx, self.cfg.eot_id, window if local else None, prefix=prefix)
+            else:
+                mask = self.causal_mask(idx, docs=True) if docs else None
+                local_mask = self.causal_mask(idx, window, docs, prefix) if local else None
         if docs:
             if cache:
                 positions = torch.arange(pos, pos + t, device=idx.device)
@@ -322,12 +436,24 @@ class Llama(nn.Module):
         if cache:
             cache[0]["pos"] = pos + t
         cos, sin = self.rope_cos[pos : pos + t], self.rope_sin[pos : pos + t]
-        x = self.tok_emb(idx)
-        if self.in_proj is not None:
-            x = self.in_proj(x)
         stats = [] if moe_stats else None
+        if getattr(self.cfg, "mhc_streams", 0):
+            x = x.unsqueeze(2).expand(-1, -1, self.cfg.mhc_streams, -1)
+        first_v = None
+        special = bool(getattr(self.cfg, "delta_layers", ())) or bool(getattr(self.cfg, "mhc_streams", 0)) or getattr(self.cfg, "value_residual", False) or self.value_embeddings is not None
+        reset = idx.eq(self.cfg.eot_id) if docs else None
         for i, block in enumerate(self.blocks):
-            x = block(x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask, stats)
+            args = (x, cos, sin, cache[i] if cache is not None else None, local_mask if i in local else mask, stats)
+            if special:
+                x = block(*args, reset=reset, first_v=first_v, value_embedding=self.value_embeddings, idx=idx, layer=i)
+                if getattr(self.cfg, "value_residual", False):
+                    x, first_v = x
+            else:
+                x = block(*args)
+        if getattr(self.cfg, "mhc_streams", 0):
+            x = x.mean(dim=2)
+        if readout is not None:
+            x = x.index_select(1, readout)
         if not moe_stats:
             return self.norm(x)
         balance, imbalance = (torch.stack(v) for v in zip(*stats))

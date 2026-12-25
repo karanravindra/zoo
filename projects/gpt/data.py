@@ -129,7 +129,8 @@ class PermSampler(Sampler):
     def __iter__(self):
         order = stage_order(self.n, self.seed + self.epoch, self.seen if self.epoch == 0 else np.empty(0, dtype=np.int64))
         self.epoch += 1
-        return iter(order.tolist())
+        # Avoid materializing a second, much larger Python list of every index.
+        return map(int, order)
 
 
 def mix_plan(lengths: list[int], weights: list[float], seed: int) -> np.ndarray:

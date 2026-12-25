@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import lightning as L
 import torch
 import torch.nn.functional as F
@@ -13,7 +15,39 @@ from lightning.pytorch.loggers import WandbLogger
 from model import Llama
 
 from zoo.metrics.text import bits_per_byte
-from zoo.training import JointOptimizer, compile_, make_scheduler
+from zoo.training import EMA, JointOptimizer, compile_, make_scheduler
+
+
+# Architecture and token identities, including fields that change behavior without
+# changing tensor shapes. Training/data/schedule settings deliberately may differ.
+MIDTRAIN_MUST_MATCH = (
+    "tokenizer vocab_size eot_id dim n_layers head_dim attention kv_rank rope_dim attn_gate qk_norm "
+    "block_size multiple_of ff_mult tie_embeddings untie_step input_proj rope_theta norm_eps doc_mask fast_doc_mask "
+    "delta_net_layers mhc_streams mhc_iters register_count register_every ngram_order ngram_buckets smear value_residual value_embeddings "
+    "global_layers window moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense"
+).split()
+
+
+def init_midtrain(module: "LitGPT", path: Path) -> None:
+    """Initialize a fresh stage from a parent checkpoint's live network only.
+
+    Call before attaching the module to a trainer. Optimizer, scheduler, EMA,
+    progress and data-order state belong to the new stage, not the parent.
+    """
+    if module._trainer is not None or module.tokens_seen or module.prev_stages:
+        raise ValueError("midtrain requires a fresh module before trainer.fit")
+    ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    old = Config.from_dict(ckpt["hyper_parameters"]["cfg"])
+    bad = [f"{name}: checkpoint {getattr(old, name)!r}, now {getattr(module.cfg, name)!r}"
+           for name in MIDTRAIN_MUST_MATCH if getattr(old, name) != getattr(module.cfg, name)]
+    if bad:
+        raise ValueError("midtrain configuration mismatch:\n  " + "\n  ".join(bad))
+    if old.untie_step and "classifier_untied" not in ckpt:
+        raise ValueError("midtrain parent lacks an explicit embedding split phase")
+    state = {k.removeprefix("net."): v for k, v in ckpt["state_dict"].items() if k.startswith("net.")}
+    module.net.load_state_dict(state, strict=True)
+    if old.untie_step:
+        module.net.classifier_untied = bool(ckpt["classifier_untied"])
 
 
 def to_float8(net: Llama, recipe: str) -> None:
@@ -71,6 +105,12 @@ class LitGPT(L.LightningModule):
         if self.cfg.fp8 != "off" and stage == "fit":
             if self.device.type != "cuda":
                 raise SystemExit("--fp8 needs a CUDA GPU")
+            length = self.cfg.block_size
+            if self.cfg.register_count:
+                from registers import expanded_length
+                length = expanded_length(self.cfg, length)
+            if self.cfg.batch_size * length % 16:
+                raise ValueError("FP8 requires batch_size * expanded sequence length to be divisible by 16")
             to_float8(self.net, self.cfg.fp8)  # before the compile
         if self.cfg.compile and stage == "fit":
             # CUDA graphs cannot accumulate gradients over micro-batches, nor capture experts that sync with the host: torch's grouped_mm copies its group offsets to the host on some GPUs (an RTX 5070 Ti, sm_120), the loop reads its counts
@@ -121,6 +161,10 @@ class LitGPT(L.LightningModule):
             total = loss + cfg.moe_aux * balance
         else:
             loss = total = self.lm_loss(window)
+        if cfg.untie_step and not self.net.classifier_untied and self.trainer.world_size > 1:
+            # DDP expects every preallocated parameter to participate on every rank.
+            # This creates a zero gradient; its Adam state is discarded at the split.
+            total = total + self.net.lm_head.weight.sum() * 0
         self.tokens_seen += (window.shape[1] - 1) * window.shape[0] * self.trainer.world_size
         self.log("train/loss", loss, on_step=True, on_epoch=False, batch_size=len(window))
         self.log("train/tokens_seen", float(self.tokens_seen), on_step=True, on_epoch=False)
@@ -190,8 +234,27 @@ class LitGPT(L.LightningModule):
         for lg in self.loggers:
             lg.log_hyperparams(derived)
 
+    def on_train_start(self) -> None:
+        if not self.cfg.resume:
+            return
+        # Lightning has now restored the optimizer and scheduler. The restored
+        # optimizer LR belongs to the old schedule (possibly a completed
+        # cooldown); the next update must instead use the new schedule at this
+        # global step, before Lightning's first scheduler.step().
+        for entry in self.trainer.lr_scheduler_configs:
+            scheduler = entry.scheduler
+            if not isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR):
+                raise RuntimeError("resume requires a LambdaLR scheduler")
+            scheduler.last_epoch = self.global_step
+            lrs = [base * fn(self.global_step) for base, fn in zip(scheduler.base_lrs, scheduler.lr_lambdas, strict=True)]
+            for group, lr in zip(scheduler.optimizer.param_groups, lrs, strict=True):
+                group["lr"] = lr
+            scheduler._last_lr = lrs
+
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["tokens_seen"] = self.tokens_seen
+        if self.cfg.untie_step:
+            checkpoint["classifier_untied"] = self.net.classifier_untied
         # the training order is `data.PermSampler`; `data.consumed(stages)` says which windows were consumed, so `--resume` can skip them
         seen = self.tokens_seen // self.cfg.block_size
         stages = [*self.prev_stages, {"n": self.n_windows, "seed": self.cfg.seed, "count": seen - sum(st["count"] for st in self.prev_stages)}]
@@ -199,6 +262,27 @@ class LitGPT(L.LightningModule):
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self.tokens_seen = checkpoint.get("tokens_seen", 0)
+        if self.cfg.untie_step:
+            if "classifier_untied" not in checkpoint:
+                raise ValueError("checkpoint lacks an explicit embedding split phase")
+            self.net.classifier_untied = bool(checkpoint["classifier_untied"])
+
+    @torch.no_grad()
+    def on_train_batch_start(self, batch, batch_idx: int) -> None:
+        if not self.cfg.untie_step or self.net.classifier_untied or self.global_step < self.cfg.untie_step:
+            return
+        head, emb = self.net.lm_head.weight, self.net.tok_emb.weight
+        head.copy_(emb)
+        # In DDP the zero dependency can have created Adam state for the reserved head.
+        for opt in self.trainer.optimizers:
+            for inner in opt.optimizers if isinstance(opt, JointOptimizer) else [opt]:
+                inner.state.pop(head, None)
+        params = list(self.parameters())
+        indices = {id(p): i for i, p in enumerate(params)}
+        for callback in self.trainer.callbacks:
+            if isinstance(callback, EMA) and callback.shadow is not None:
+                callback.shadow[indices[id(head)]].copy_(callback.shadow[indices[id(emb)]])
+        self.net.classifier_untied = True
 
     def configure_optimizers(self):
         cfg = self.cfg

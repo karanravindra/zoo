@@ -168,6 +168,10 @@ def fuse_norms(net) -> None:
     hands to the next block (or to the final norm), and that one adds and normalizes them in a single pass. Nothing else of the network sees a `_Pending`."""
     from model import MoE
 
+    cfg = net.cfg
+    if any((getattr(cfg, "delta_layers", ()), getattr(cfg, "mhc_streams", 0), getattr(cfg, "register_count", 0), getattr(cfg, "ngram_order", 0), getattr(cfg, "smear", False), getattr(cfg, "value_residual", False), getattr(cfg, "value_embeddings", False))):
+        return
+
     def fused(norm):
         return lambda x: rmsnorm_bf16(x, norm.weight, norm.eps)
 

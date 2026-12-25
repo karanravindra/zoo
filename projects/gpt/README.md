@@ -33,7 +33,7 @@ dominated by the initial weights.
 | --- | --- |
 | `download` | Streams one source's documents (`--source fineweb-edu`, `wiki`, `code`, `math`, `books` or `chat`; the table under "Data pipeline") into text shards of `--shard-mb` MB: enough text for `--tokens` (500M) tokens at a 4,096 vocabulary, measured with a throwaway BPE on the first `--sample-mb` MB, and a fixed validation set. Wikipedia drops the articles of WikiText-103's validation and test sets. |
 | `tokenizer` | Trains one BPE of the largest `--sizes` entry on a sample of `--sample-mb` MB with the `--sources` shares of its bytes (gigatoken), and writes every size as a prefix of it. Records each source's tokens per byte on its validation text at every size. |
-| `encode` | Encodes the downloaded sources with every size of a tokenizer set (`--tokenizer`, `--vocab`, `--sources` narrow it) into token shards, every document followed by an end-of-text id. |
+| `encode` | Encodes the downloaded sources with every size of a tokenizer set (`--tokenizer`, `--vocab`, `--sources` narrow it) into token shards, every document followed by an end-of-text id. Copies supplied `groups.json` declarations from raw source splits into encoded splits. |
 | `describe` | Prints torch's environment (version, devices, dtype, threads), the model of the flags (`--dim`, `--n-layers`, `--ff-mult`, `--aspect`, `--block-size`, ... as `pretrain`), its parameter counts (and, for a mixture of experts, the active ones) and training FLOPs per token, the torchinfo summary of the network (as `pretrain` prints it, one level deeper: the attention and MLP of each block) and one forward pass on CPU. No corpus and no training: `--vocab-size` (4096 by default) stands in for the corpus's. |
 | `pretrain` | Trains on a mix of encoded sources (`--tokenizer`, `--vocab-size`, `--mix a=0.6,b=0.4`: the weights are the shares of a batch's windows, and `--val-sources` picks the texts it is scored on). Takes the end-of-text id from the corpus. Checkpoints the best by `val/loss`. `--aspect A` sizes the model by `--n-layers` alone (width = A x layers), `--max-flops C` trains to a compute budget (steps = C / (FLOPs per token x `--global-batch`), at most one pass over the corpus), `--tokens-per-param R` trains to R tokens per parameter instead (steps = R x parameters / `--global-batch`, capped the same way; the parameters are the total with the tied embedding, as the tokens-per-parameter figures below count them, and for a MoE the ones a token uses; not together with `--max-flops`), and `--lr-width-exp p` scales the peak LR by `(256 / width) ** p`, so one learning-rate rule covers a ladder of sizes. |
 | `sample` | Continues a prompt from a checkpoint (the EMA weights when the run had `--ema`). `--temperature 0` is greedy; `--repetition-penalty` > 1 discourages tokens already in the text. The tokenizer is the checkpoint's own (`--tokenizer` and `--vocab-size` in its config). |
@@ -87,6 +87,33 @@ Notes:
   of `--block-size` or more is full attention, so it only does something at a context longer than the window (e.g. `--block-size 2048`).
   The FLOPs per token count a windowed layer's attention over `window` positions. Generation still keeps every key in the KV cache
   (at most `block_size`) and masks the window.
+- **Experimental attention.** `--attention mha` is the default standard multi-head attention; `--attention mla`
+  uses compressed KV latents (`--kv-rank 128`) and a shared rotary key (`--rope-dim 32`, positive, even and
+  at most the head dimension). MLA caches the latent and rotary key during generation, then expands the latent
+  to keys and values; it is not an absorbed-matmul decoding implementation. `--attn-gate` adds a learned
+  sigmoid output gate per head, and `--qk-norm` applies parameter-free per-head RMS normalization to queries
+  and keys. Both default off and work with either attention type; they change the model, so compare runs
+  with the rest of the configuration and data held fixed.
+  For a 12-layer local/global comparison, `--global-layers 4,8,12 --window 512 --doc-mask` makes those
+  three layers global and the rest local, all respecting document boundaries. `--fast-doc-mask` opts into
+  an alternative CUDA document BlockMask builder when document masking is enabled; other cases use the
+  ordinary path. It conservatively marks candidate 128-token blocks and applies the token predicate within
+  them. Measure correctness and throughput on the target setup rather than assuming a speedup.
+- **Experimental EMA and embedding split.** `--fast-ema` caches tensor lists for the same foreach EMA
+  operations when eligible, rebuilding the cache when tensors change and otherwise falling back to the
+  ordinary update; it is off by default. `--untie-step N` splits tied input/output embeddings after N
+  optimizer steps (0 disables it), and requires initially tied embeddings. Checkpoints preserve whether
+  the split has happened; scoring loads the matching state. Use `--no-tie-embeddings` for an untied model
+  from the start. The standalone profiler does not support nonzero `--untie-step`.
+- **Experimental architecture fields.** `--register-count` adds learned register tokens;
+  `--register-every 0` uses a prefix only, while a positive interval adds slots as well as the prefix.
+  `--delta-net-layers` is a comma-separated list of 1-based layer numbers. `--mhc-streams` and
+  `--mhc-iters` configure multi-stream residual connections and their iterations. `--ngram-order` and
+  `--ngram-buckets` configure hashed n-gram embeddings; `--smear` enables token smearing.
+  `--value-residual` enables value residuals with MHA only. Separately, `--value-embeddings` adds
+  alternating token-conditioned per-head V embeddings (MHA only, without registers or delta-net layers).
+  These are experimental model changes;
+  compare them separately and do not assume a throughput or quality improvement.
 - **Muon.** `--optimizer muon` trains the 2D matrices inside the blocks (except a mixture of experts' routers) with Muon at `--muon-lr` (AdamW units, torch's `match_rms_adamw`;
   0 = `--lr`, momentum `--muon-momentum`), and the embedding, input projection and norms with AdamW at `--lr`.
 - **W&B sweeps.** A sweep over a boolean flag (`--val-by-pos`, `--doc-mask`) needs `${args_no_boolean_flags}` in its `command`: tyro takes a bare `--flag`, not `--flag=True`.
@@ -122,11 +149,25 @@ Notes:
   cannot accumulate gradients (the next replay overwrites the previous micro-batch's gradient tensors), so a run that accumulates compiles without them (`compile_(..., cudagraphs=False)`, automatic here): the same
   numbers, a little slower. Windows are consecutive, shuffled each epoch; a run is usually under one epoch, so `--max-steps` ends it (`--epochs` is -1).
 - **FP8.** `--fp8 tensorwise` swaps the Linears of the transformer blocks for torchao's `Float8Linear` (dynamic per-tensor scaling, float8 matmuls forward and backward, the weights kept in their own precision; CUDA only, `uv run --group gpt`).
+  Routers, modules named `gate`, and linears whose dimensions are not multiples of 16 are excluded; FP8 is an
+  experimental numerical choice, not a guaranteed end-to-end speedup.
   The embedding, the output projection, the routers and the attention scores stay bf16, and the checkpoint keys do not change, so a plain network loads it. On the RTX 5070 Ti (16,384 tokens per matmul, compiled, forward and backward of one block's seven Linears)
   float8 against bf16 is 1.11x at width 512, 1.34x at 640, 1.53x at 768, 2.4x at 2048 and 2.7x at 4096; the `rowwise` recipe is slower than bf16 at 512 to 768 (0.4x to 0.6x), so only `tensorwise` is offered.
   It pays from about width 640. At 6 layers (width 384), 24,750 steps, LR x0.5 of the width rule, float8 ended 0.008 to 0.010 above bf16 in validation loss on the same seed and 0.003 to 0.004 above a bf16 run on another seed, while the two bf16 seeds differ by 0.004 to 0.007: no cost can be told from the noise, and one of up to about 0.01 cannot be excluded. It ran 1.11x faster there. Wider sizes are not tested.
   A short run cannot show the effect: two identical bf16 runs (4 layers, the width rule's LR, same seed) ended 2,000 steps at validation losses 4.85 and 4.52. Compare at the full length, at an LR below the rule's, against a repeat of the bf16 run for the noise.
 - **Multi-GPU.** `--devices N` trains with DDP. It is wired up but not yet tried.
+
+### Dec 21 sliding-window attention study
+
+The SWA study compares local/global attention with document boundaries, including prefix-register
+visibility. `--persistent-prefix` is a boolean, off by default: with prefix-only registers
+(`--register-count > 0`, `--register-every 0`), local layers can also attend to prefix registers
+beyond their window, within the same document.
+
+The planned continuation branches are T20 → T40 → T50 and T40 → T80 → T100, where T is
+tokens per parameter. `--resume` restores training state and data order; restarting from a cooled
+checkpoint returns the LR to the configured peak before the new branch's cooldown. These are
+study branches, not evidence of an improvement.
 
 ### Corpus manifests and new training stages
 
@@ -155,6 +196,12 @@ groups are declarations, **not** semantic deduplication or benchmark-decontamina
 Existing download/encode commands do not by themselves establish those group declarations; supply them
 from a suitable data builder before manifesting.
 The verify `--vocab-size` must match the encoded tokenizer directory; this example uses 16,384.
+
+`pretrain --midtrain <parent.ckpt> --corpus-manifest <manifest.json>` starts a new stage from the
+parent's **live network weights**, not EMA weights. Architecture and token identity settings must match;
+optimizer, scheduler, EMA, progress and data order start fresh. The manifest preflight also checks parent
+and child tokenizer identity and declared stage separation. This differs from `--resume`, which restores
+training state and continues the same data order; a manifest's digest is saved and checked on resume.
 
 The preparation CLI is also directly available as `uv run --group gpt projects/gpt/prepare.py --help`;
 it parses its local `ImportSources` command, separate from `cli.py`. FineWeb-Edu's `sample-100BT`

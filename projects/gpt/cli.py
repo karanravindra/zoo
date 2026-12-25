@@ -25,9 +25,11 @@ with local files in `<runs>/gpt/<run id>/`: `checkpoints/` (the best by val/loss
 `csv/metrics.csv`.
 """
 
+import hashlib
 import os
 import sys
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated
 
 import numpy as np
@@ -47,9 +49,10 @@ PROJECT = "gpt"
 
 
 RESUME_MUST_MATCH = (
-    "dim n_layers aspect head_dim block_size multiple_of ff_mult tie_embeddings input_proj rope_theta norm_eps doc_mask global_layers window "
+    "dim n_layers aspect head_dim attention kv_rank rope_dim attn_gate qk_norm block_size multiple_of ff_mult tie_embeddings untie_step input_proj rope_theta norm_eps doc_mask fast_doc_mask global_layers window "
+    "delta_net_layers mhc_streams mhc_iters register_count register_every ngram_order ngram_buckets smear value_residual value_embeddings "
     "moe_experts moe_top_k moe_shared moe_expert_mult moe_first_dense moe_aux "
-    "fp8 tokenizer vocab_size mix global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema seed"
+    "fp8 tokenizer vocab_size mix global_batch lr lr_width_exp weight_decay beta2 optimizer muon_lr muon_momentum lr_schedule warmup grad_clip ema fast_ema seed midtrain corpus_manifest corpus_sha256"
 ).split()  # what a resumed run must share with its checkpoint: the model, the optimizer and the data order (the mix, so the same windows in the same plan)
 
 
@@ -57,7 +60,16 @@ def resume_mismatches(old: dict, cfg: Config) -> list[str]:
     """The `RESUME_MUST_MATCH` flags whose value differs from the checkpoint's config `old`. A flag the checkpoint predates
     counts as its default, so a checkpoint made before `--moe-experts` existed is a dense model."""
     default = lambda f: Config.__dataclass_fields__[f].default
-    return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in RESUME_MUST_MATCH if old.get(f, default(f)) != getattr(cfg, f)]
+    fields = [*RESUME_MUST_MATCH]
+    if "persistent_prefix" in Config.__dataclass_fields__:
+        fields.append("persistent_prefix")
+    return [f"--{f.replace('_', '-')}: checkpoint {old.get(f, default(f))!r}, now {getattr(cfg, f)!r}" for f in fields if old.get(f, default(f)) != getattr(cfg, f)]
+
+
+def mix_window_count(lengths: dict[str, int], weights: dict[str, float]) -> int:
+    """Number of windows in data.mix_plan, including per-source rounding."""
+    n = int(min(lengths[name] / weight for name, weight in weights.items()))
+    return sum(int(n * weight) for weight in weights.values())
 
 
 def resume_state(cfg: Config, n_windows: int) -> tuple[dict, list[dict]]:
@@ -92,6 +104,11 @@ def pretrain(cfg: Config) -> None:
 
     seed_everything(cfg.seed, deterministic=cfg.deterministic)
     weights = cfg.mix_weights
+    if cfg.corpus_manifest:
+        digest = hashlib.sha256(Path(cfg.corpus_manifest).read_bytes()).hexdigest()
+        if cfg.corpus_sha256 and cfg.corpus_sha256 != digest:
+            raise ValueError("corpus_sha256 does not match the manifest")
+        cfg.corpus_sha256 = digest
     train_meta = {name: load_meta(corpus_root(cfg, name), "train") for name in weights}
     val_meta = {name: load_meta(corpus_root(cfg, name), "validation") for name in cfg.val_names}
     for name, meta in {**train_meta, **val_meta}.items():
@@ -101,7 +118,7 @@ def pretrain(cfg: Config) -> None:
     cfg.eot_id = next(iter(train_meta.values()))["eot_id"]
     cfg.tokens_per_byte = {name: meta["length"] / meta["num_bytes"] for name, meta in val_meta.items()}
     lengths = {name: (meta["length"] - 1) // cfg.block_size for name, meta in train_meta.items()}
-    n_windows = int(min(lengths[name] / weights[name] for name in weights))  # one epoch of the mix (`data.mix_plan`)
+    n_windows = mix_window_count(lengths, weights)
     train_tokens = n_windows * cfg.block_size + 1
     ckpt, stages = resume_state(cfg, n_windows) if cfg.resume else (None, [])
     seen = consumed(stages)
@@ -110,6 +127,13 @@ def pretrain(cfg: Config) -> None:
         cfg.max_steps = cfg.budget_steps(train_tokens)
         if wanted > cfg.max_steps + cfg.val_every:
             print(f"WARNING: {f'max_flops {cfg.max_flops:.1e}' if cfg.max_flops else f'tokens_per_param {cfg.tokens_per_param:g}'} needs {wanted:,} steps but one pass over the {train_tokens:,}-token mix is {cfg.max_steps:,}: capped, because more would repeat data (download more text, or mix in fewer sources, for a longer run)")
+    if cfg.corpus_manifest:
+        from corpus_manifest import verify_corpus
+
+        roots = {name: corpus_root(cfg, name) for name in set(weights) | set(cfg.val_names)}
+        verify_corpus(cfg, roots, parent_ckpt=Path(cfg.midtrain) if cfg.midtrain else None)
+    if cfg.corpus_manifest and cfg.max_steps * cfg.global_batch > n_windows * cfg.block_size:
+        raise ValueError("training budget exceeds the usable whole windows in the verified corpus")
     if ckpt is not None:
         done = ckpt["global_step"]
         if cfg.max_steps <= done:
@@ -128,9 +152,16 @@ def pretrain(cfg: Config) -> None:
     if cfg.moe_experts:
         print(f"MoE: {len(cfg.moe_layers)} layers of {cfg.moe_shared} shared + {cfg.moe_experts} routed experts (top {cfg.moe_top_k}, hidden {cfg.moe_hidden} each); {cfg.n_params_active / 1e6:.2f}M parameters active per token, balance loss {cfg.moe_aux:g}")
     print(f"{cfg.global_batch:,} tokens per step ({cfg.grad_accum} micro-batches of {cfg.batch_size} x {cfg.block_size}); {cfg.max_steps:,} steps = {tokens:,} tokens = {tokens / cfg.n_params_active:.1f} per parameter = {tokens * cfg.train_flops_per_token:.2e} FLOPs")
+    if cfg.delta_layers or cfg.mhc_streams or cfg.ngram_order or cfg.smear or cfg.value_residual or cfg.value_embeddings or cfg.register_count:
+        print("FLOPs are approximate: DeltaNet recurrence and mHC, n-gram, smear, value-residual and value-embedding operations are omitted.")
     val_steps = [s for s in cfg.val_steps if ckpt is None or s > ckpt["global_step"]]
     print(f"{len(val_steps)} validations: every {cfg.val_every} steps at first, then {cfg.val_growth:.0%} further apart each time" + (f", the last at step {val_steps[-1]:,}" if val_steps else ""))
+    del ckpt  # Lightning loads it again for fit; do not retain a second optimizer/model copy in RAM
     module = LitGPT(asdict(cfg))
+    if cfg.midtrain and not cfg.resume:
+        from pretrain import init_midtrain
+
+        init_midtrain(module, Path(cfg.midtrain))
     module.prev_stages, module.n_windows = stages, n_windows
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)
 
@@ -199,6 +230,8 @@ def describe(cfg: DescribeConfig) -> None:
         print(f"  MoE layers {sorted(i + 1 for i in cfg.moe_layers)}: {cfg.moe_shared} shared + {cfg.moe_experts} routed experts of hidden size {cfg.moe_hidden} (top {cfg.moe_top_k}), {cfg.moe_impl} dispatch; the other layers are dense")
         print(f"  {cfg.n_params_active / 1e6:.2f}M of the parameters are active per token")
     print(f"  {cfg.n_params / 1e6:.2f}M parameters ({cfg.n_params_body / 1e6:.2f}M outside the embedding), {cfg.train_flops_per_token:.3e} training FLOPs per token")
+    if cfg.delta_layers or cfg.mhc_streams or cfg.ngram_order or cfg.smear or cfg.value_residual or cfg.value_embeddings or cfg.register_count:
+        print("  FLOPs are approximate: DeltaNet recurrence and mHC, n-gram, smear, value-residual and value-embedding operations are omitted.")
     summary(Llama(cfg).eval(), input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=3)
 
 

@@ -44,6 +44,22 @@ class Config(RunConfig):
     n_layers: int = 6
     aspect: int = 0  # > 0: dim = aspect * n_layers (overrides dim), so n_layers alone sizes the model: a ladder for scaling-law sweeps
     head_dim: int = 64  # attention heads = dim / head_dim
+    attention: Literal["mha", "mla"] = "mha"  # standard multi-head or low-rank latent attention
+    kv_rank: int = 128  # MLA compressed KV width
+    rope_dim: int = 32  # MLA rotary dimensions within each head
+    attn_gate: bool = False  # per-head attention output gate
+    qk_norm: bool = False  # normalize queries and keys
+    delta_net_layers: str = ""  # comma-separated 1-indexed layers using DeltaNet instead of attention
+    mhc_streams: int = 0  # residual streams for mHC; 0 disables it
+    mhc_iters: int = 10  # Sinkhorn iterations for mHC
+    register_count: int = 0  # learned register tokens
+    register_every: int = 0  # 0: prefix only; > 0: also insert after every N tokens
+    persistent_prefix: bool = False  # keep prefix registers visible beyond local attention windows, within their document
+    ngram_order: int = 0  # 0 disables n-grams; otherwise 2, 3 or 4
+    ngram_buckets: int = 4096  # hashed n-gram embedding buckets
+    smear: bool = False  # mix in the preceding token embedding
+    value_residual: bool = False  # mix first-layer values into later MHA layers
+    value_embeddings: bool = False  # add learned token-dependent values to MHA
     block_size: int = 256  # context length
     multiple_of: int = 32  # the SwiGLU hidden size (about 8/3 * dim) is rounded up to a multiple of this
     ff_mult: float = 0.0  # > 0: the SwiGLU hidden size is ff_mult * dim (before rounding) instead of Llama's 8/3 * dim; 4 = a 4x MLP
@@ -52,6 +68,7 @@ class Config(RunConfig):
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     doc_mask: bool = False  # attention stays inside a document (FlexAttention); off = plain causal attention (flash)
+    fast_doc_mask: bool = False  # use the fast document masking implementation
     global_layers: str = ""  # comma-separated 1-indexed layers that keep full attention, e.g. "1,2,3,4": every other layer attends to the last `window` tokens only (FlexAttention); "" = every layer is global
     window: int = 512  # sliding-window length of the layers not in `global_layers` (a window of block_size or more is full attention)
     # DeepSeekMoE (Dai et al. 2024), a mixture of experts in place of the MLP
@@ -79,6 +96,8 @@ class Config(RunConfig):
     muon_momentum: float = 0.95  # Muon momentum (Nesterov)
     lr_schedule: Literal["constant", "cosine", "linear", "onecycle"] = "constant"  # no decay
     ema: float = 0.999  # validation, checkpoints and samples use the weight average
+    fast_ema: bool = False  # use the fast EMA implementation
+    untie_step: int = 0  # split tied embeddings after this many optimizer steps; 0 disables
     warmup: int = 200
     grad_clip: float = 1.0
     log_every: int = 20  # steps between logged train metrics
@@ -93,6 +112,9 @@ class Config(RunConfig):
     sample_top_k: int = 40
     # resuming
     resume: str = ""  # continue from this checkpoint: its weights, EMA, optimizer and step, on windows the run has not seen (the data order is a fixed permutation of the corpus, seeded by --seed). max_flops / max_steps are then the run's TOTAL, so raise them; model and optimizer flags must match the checkpoint (a mismatch is an error naming them); a constant LR only
+    midtrain: str = ""  # parent checkpoint for a new weights-only training stage
+    corpus_manifest: str = ""  # verified corpus manifest; required for midtraining
+    corpus_sha256: str = ""  # manifest digest, populated and checked before training
     allow_repeat_data: bool = False  # resume from a checkpoint that does not record its data order (made before this flag existed): its seen windows are unknown, so about steps*global_batch/corpus of the new ones repeat it
     cooldown: int = 0  # > 0: the run's last this-many steps decay the LR linearly from the peak to min_lr_ratio x peak (constant before that; --lr-schedule stays constant). With --resume it branches a decayed copy off a constant-LR run: set max_flops so that max_steps - cooldown is the checkpoint's step. Such a run cannot be extended
     # runtime
@@ -103,6 +125,33 @@ class Config(RunConfig):
     def __post_init__(self) -> None:
         if self.aspect:
             self.dim = self.aspect * self.n_layers
+        if self.dim <= 0 or self.head_dim <= 0 or self.dim % self.head_dim:
+            raise ValueError("dim and head_dim must be positive and dim must be divisible by head_dim")
+        if self.attention not in ("mha", "mla"):
+            raise ValueError("attention must be mha or mla")
+        if self.kv_rank <= 0:
+            raise ValueError("kv_rank must be positive")
+        if self.attention == "mla" and (self.rope_dim <= 0 or self.rope_dim > self.head_dim or self.rope_dim % 2):
+            raise ValueError("MLA rope_dim must be positive, even and no larger than head_dim")
+        if self.value_residual and (self.attention != "mha" or self.delta_layers):
+            raise ValueError("value_residual requires MHA and no DeltaNet layers")
+        if self.value_embeddings and (self.attention != "mha" or self.delta_layers or self.register_count):
+            raise ValueError("value_embeddings requires MHA without DeltaNet or registers")
+        _ = self.delta_layers
+        if self.mhc_streams < 0 or self.mhc_iters < 1:
+            raise ValueError("mhc_streams must be nonnegative and mhc_iters must be positive")
+        if self.register_count < 0 or self.register_every < 0:
+            raise ValueError("register_count and register_every must be nonnegative")
+        if self.persistent_prefix and (not self.register_count or self.register_every):
+            raise ValueError("persistent_prefix requires prefix-only registers (register_count > 0 and register_every = 0)")
+        if self.ngram_order not in (0, 2, 3, 4) or self.ngram_buckets < 1:
+            raise ValueError("ngram_order must be 0, 2, 3 or 4 and ngram_buckets must be positive")
+        if self.untie_step < 0 or (self.untie_step and not self.tie_embeddings):
+            raise ValueError("untie_step must be nonnegative and requires tied embeddings")
+        if self.midtrain and not self.corpus_manifest:
+            raise ValueError("midtrain requires corpus_manifest")
+        if self.corpus_sha256 and not self.corpus_manifest:
+            raise ValueError("corpus_sha256 requires corpus_manifest")
         self.window_layers  # validates global_layers and window
         _ = self.moe_layers  # validates the moe_* fields
         if self.max_flops and self.tokens_per_param:
@@ -124,6 +173,22 @@ class Config(RunConfig):
     def val_names(self) -> list[str]:
         """The sources whose validation split is scored."""
         return list(parse_weights(self.val_sources) or self.mix_weights)
+
+    @property
+    def delta_layers(self) -> frozenset[int]:
+        """Zero-indexed DeltaNet layers, parsed from 1-indexed layer numbers."""
+        if not self.delta_net_layers.strip():
+            return frozenset()
+        try:
+            parts = self.delta_net_layers.split(",")
+            if any(not p.strip() for p in parts):
+                raise ValueError
+            layers = {int(p.strip()) for p in parts}
+        except ValueError:
+            raise ValueError("delta_net_layers must be comma-separated 1-indexed layer numbers") from None
+        if not layers <= set(range(1, self.n_layers + 1)):
+            raise ValueError(f"delta_net_layers must be within 1..{self.n_layers}")
+        return frozenset(i - 1 for i in layers)
 
     @property
     def window_layers(self) -> frozenset[int]:
@@ -174,12 +239,34 @@ class Config(RunConfig):
         n_moe = len(self.moe_layers)
         dense_mlp = 3 * d * h
         moe_mlp = d * e + 3 * d * he * (self.moe_shared + e)  # the router, the shared experts and the routed ones
-        return self.n_layers * (4 * d * d + 2 * d) + (self.n_layers - n_moe) * dense_mlp + n_moe * moe_mlp + d + (d * d if self.input_proj else 0)
+        n_delta = len(self.delta_layers)
+        extra = 0
+        if n_delta:
+            from deltanet import param_count
+            extra += n_delta * (param_count(self) - self.attn_params)
+        if self.mhc_streams:
+            from mhc import param_count
+            extra += 2 * self.n_layers * param_count(self)
+        if self.ngram_order or self.smear:
+            from ngram import param_count
+            extra += param_count(self)
+        if self.value_embeddings:
+            from value_embeddings import param_count
+            extra += param_count(self)
+        extra += self.register_count * d
+        extra += (self.n_layers - 1) * self.n_heads if self.value_residual else 0
+        return self.n_layers * (self.attn_params + 2 * d) + (self.n_layers - n_moe) * dense_mlp + n_moe * moe_mlp + d + (d * d if self.input_proj else 0) + extra
+
+    @property
+    def attn_params(self) -> int:
+        d = self.dim
+        projections = 4 * d * d if self.attention == "mha" else 2 * d * d + d * (self.kv_rank + self.rope_dim) + self.kv_rank * self.n_heads * (2 * self.head_dim - self.rope_dim)
+        return projections + (d * self.n_heads if self.attn_gate else 0)
 
     @property
     def n_params(self) -> int:
-        """All parameters; a tied embedding counts once, an untied output matrix is a second one."""
-        return self.n_params_body + (1 if self.tie_embeddings else 2) * self.vocab_size * self.dim
+        """All allocated parameters, including a head reserved for scheduled untying."""
+        return self.n_params_body + (2 if not self.tie_embeddings or self.untie_step else 1) * self.vocab_size * self.dim
 
     @property
     def n_params_active(self) -> int:
@@ -205,13 +292,24 @@ class Config(RunConfig):
         """Forward + backward FLOPs per token at the full context: matmuls only, 2 FLOPs per multiply-add, the
         backward pass costing two forwards (the "6 * params * tokens" rule, plus attention). Norms, RoPE and
         activations are left out; causal masking is not credited, so attention counts every position (a windowed layer, `window` of them).
-        A mixture-of-experts layer counts what a token uses: the router, the shared experts and its `moe_top_k` routed ones (not all `moe_experts`)."""
+        A mixture-of-experts layer counts what a token uses. Registers increase the block sequence length.
+        DeltaNet counts its parameters as projection matmuls but omits recurrence; mHC, n-gram, smear and
+        value-residual and value-embedding operations are omitted. This is an approximation, not a measured FLOP count."""
         d, t = self.dim, self.block_size
-        n_local, n_moe = len(self.window_layers), len(self.moe_layers)
-        attn = lambda span: 8 * d * d + 4 * span * d  # q, k, v, o projections; QK^T and the weighted sum over span positions  # noqa: E731
+        if self.register_count:
+            from registers import expanded_length
+            t = expanded_length(self, t)
+        delta = self.delta_layers
+        n_local, n_moe = len(self.window_layers - delta), len(self.moe_layers)
+        attn = lambda span: 2 * self.attn_params + 4 * span * d  # projections; QK^T and weighted sum  # noqa: E731
         mlp = 6 * d * self.hidden_dim  # the three SwiGLU matrices
         moe = 2 * d * self.moe_experts + 6 * d * self.moe_hidden * (self.moe_shared + self.moe_top_k)  # router, then three matrices per active expert
-        forward = (self.n_layers - n_local) * attn(t) + n_local * attn(self.window) + (self.n_layers - n_moe) * mlp + n_moe * moe + 2 * self.vocab_size * d  # plus the output projection
+        local_span = min(self.window + (self.register_count if self.persistent_prefix else 0), t)
+        block_forward = (self.n_layers - n_local - len(delta)) * attn(t) + n_local * attn(local_span) + (self.n_layers - n_moe) * mlp + n_moe * moe
+        if delta:
+            from deltanet import param_count
+            block_forward += len(delta) * 2 * param_count(self)
+        forward = block_forward * t / self.block_size + 2 * self.vocab_size * d + (2 * d * d if self.input_proj else 0)
         return 3 * forward
 
     @property
