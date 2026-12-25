@@ -97,7 +97,7 @@ class LitGPT(L.LightningModule):
         self.n_windows = 0  # training windows of the corpus (set by cli.py)
         self.loss_impl = "torch"
         self.val_names = self.cfg.val_names
-        self.val_sums: dict[str, list[float]] = {}  # per validation source: summed loss and window count of the running validation
+        self.val_sums: dict[str, tuple[torch.Tensor, int]] = {}
 
     def setup(self, stage: str) -> None:
         on_cuda_bf16 = self.device.type == "cuda" and "bf16" in self.cfg.precision
@@ -185,9 +185,11 @@ class LitGPT(L.LightningModule):
         tpb = self.cfg.tokens_per_byte.get(name)
         if tpb:
             self.log(f"val/bpb/{name}", bits_per_byte(loss, tpb, 1), on_step=False, on_epoch=True, batch_size=len(window), sync_dist=True, add_dataloader_idx=False)  # tokens per byte, so one byte's worth of tokens
-        sums = self.val_sums.setdefault(name, [0.0, 0.0])
-        sums[0] += float(loss) * len(window)
-        sums[1] += len(window)
+        # Keep the weighted sum on device until the end of validation.
+        dtype = torch.float32 if loss.device.type == "mps" else torch.float64
+        weighted = loss.detach().to(dtype) * len(window)
+        previous, count = self.val_sums.get(name, (0, 0))
+        self.val_sums[name] = (previous + weighted, count + len(window))
 
     def on_validation_epoch_end(self) -> None:
         """Logs `val/loss` and `val/bpb` (the means over the validation sources, weighted by the mix: a source that is not in it counts for nothing,
@@ -198,7 +200,8 @@ class LitGPT(L.LightningModule):
         mean = {}
         for n in self.val_names:  # the same order on every device: the sums are added up over them
             if n in self.val_sums:
-                total_n = self.trainer.strategy.reduce(torch.tensor(self.val_sums[n], device=self.device, dtype=torch.float64), reduce_op="sum")
+                summed, count = self.val_sums[n]
+                total_n = self.trainer.strategy.reduce(torch.stack((summed, summed.new_tensor(count))), reduce_op="sum")
                 mean[n] = float(total_n[0] / total_n[1])
         self.val_sums = {}
         if mean:

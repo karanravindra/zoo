@@ -1010,6 +1010,22 @@ class ValScheduleTests(unittest.TestCase):
         self.assertEqual(EvalConfig(tasks=("core", "blimp", "val")).tasks, (*CORE_TASKS, "val"))
         self.assertEqual(EvalConfig(tasks=("core",), quick=True).tasks, CORE_TASKS)
 
+    def test_weighted_validation(self):
+        from dataclasses import asdict
+
+        module = pretrain.LitGPT(asdict(self.cfg(sample_tokens=0)))
+        module.trainer = SimpleNamespace(
+            strategy=SimpleNamespace(reduce=lambda value, reduce_op: value), sanity_checking=True,
+        )
+        x = torch.zeros(3, 17, dtype=torch.long)
+        with patch.object(module, "log") as log, patch.object(module, "lm_loss", side_effect=[torch.tensor(float(v), requires_grad=True) for v in (3, 5)]):
+            module.validation_step(x, 0)
+            module.validation_step(x[:1], 1)
+            self.assertFalse(next(iter(module.val_sums.values()))[0].requires_grad)
+            module.on_validation_epoch_end()
+            self.assertEqual(dict(c.args for c in log.call_args_list)["val/loss"], 3.5)
+            self.assertFalse(module.val_sums)
+
     def cfg(self, **kw) -> Config:
         return Config(**({"vocab_size": 32, "dim": 16, "head_dim": 8, "n_layers": 2, "block_size": 16, "eot_id": 1, "multiple_of": 8, "val_every": 10, "val_growth": 0.5, "max_steps": 100} | kw))
 
