@@ -3,14 +3,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
 from zoo.data.text import Shards, TokenDataset, write_token_corpus
 from zoo.training.callbacks import ThroughputMonitor
-from zoo.training.config import RunConfig
+from zoo.training.config import RunConfig, val_steps
 from zoo.training.schedule import make_scheduler
 from zoo.training.trainer import channels_last_, make_trainer
 
@@ -113,3 +113,85 @@ class PerformanceSettingsTests(unittest.TestCase):
                 other = make()
                 other.load_state_dict(net.state_dict())  # a checkpoint loads into a module with the other layout
                 torch.testing.assert_close(other(x), reference)
+
+
+class ValidationScheduleTests(unittest.TestCase):
+    """`RunConfig.val_every` through `make_trainer`: the optimizer steps a fit validates after, on a tiny CPU module."""
+
+    def fit(self, batches: int = 5, accumulate: int = 1, **cfg) -> tuple[list[int], object]:
+        import lightning as L
+        from torch.utils.data import DataLoader, TensorDataset
+
+        seen: list[int] = []
+
+        class Tiny(L.LightningModule):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = torch.nn.Linear(2, 1)
+
+            def training_step(self, batch, i):
+                return self.w(batch[0]).pow(2).mean()
+
+            def validation_step(self, batch, i):
+                self.log("val/loss", self.w(batch[0]).pow(2).mean())
+
+            def test_step(self, batch, i):
+                self.log("test/loss", self.w(batch[0]).pow(2).mean())
+
+            def on_validation_epoch_end(self) -> None:
+                if not self.trainer.sanity_checking:
+                    seen.append(self.trainer.global_step)
+
+            def configure_optimizers(self):
+                return torch.optim.SGD(self.parameters(), lr=0.01)
+
+        train = DataLoader(TensorDataset(torch.randn(batches, 2)), batch_size=1)
+        val = DataLoader(TensorDataset(torch.randn(4, 2)), batch_size=2)
+        settings = {"dev": True, "compile": False, "precision": "32-true", "num_workers": 0} | cfg
+        trainer = make_trainer(RunConfig(**settings), "zoo-test", monitor="val/loss", accelerator="cpu", accumulate_grad_batches=accumulate,
+                               enable_progress_bar=False, enable_model_summary=False)
+        module = Tiny()
+        trainer.fit(module, train, val)
+        return seen, trainer
+
+    def test_the_default_validates_once_per_epoch(self):
+        self.assertEqual(self.fit(epochs=3)[0], [5, 10, 15])
+
+    def test_val_every_counts_steps_across_epochs_and_always_validates_the_last(self):
+        self.assertEqual(self.fit(epochs=3, val_every=4)[0], [4, 8, 15])  # 12 is within 4 steps of the last, so dropped
+        self.assertEqual(self.fit(epochs=3, val_every=5)[0], [5, 10, 15])  # the last step once, not twice
+        self.assertEqual(self.fit(epochs=1, val_every=7)[0], [5])  # longer than the run: just the end
+        self.assertEqual(self.fit(epochs=2, max_steps=7, val_every=3)[0], [3, 7])  # max_steps ends it mid-epoch
+
+    def test_val_every_is_in_optimizer_steps_under_gradient_accumulation(self):
+        self.assertEqual(self.fit(batches=10, accumulate=2, epochs=2, val_every=3)[0], [3, 6, 10])
+        self.assertEqual(self.fit(batches=5, accumulate=2, epochs=3, val_every=2)[0], [2, 4, 6, 9])  # an odd epoch: steps realign at each epoch
+
+    def test_val_growth_spreads_validations_out(self):
+        seen, _ = self.fit(batches=50, epochs=2, val_every=5, val_growth=0.5)
+        self.assertEqual(seen, val_steps(5, 100, 0.5))
+        self.assertEqual(seen[:2], [5, 10])
+        self.assertLess(len(seen), 20)
+
+    def test_a_real_run_keeps_the_best_and_last_checkpoints_and_test_still_runs(self):
+        with tempfile.TemporaryDirectory() as d, patch("zoo.training.trainer.runs_root", lambda project: Path(d) / project):
+            seen, trainer = self.fit(epochs=3, val_every=4, dev=False, wandb="disabled", csv=False)
+            self.assertEqual(seen, [4, 8, 15])
+            ckpts = {p.name for p in Path(trainer.checkpoint_callback.dirpath).iterdir()}
+            self.assertIn("last.ckpt", ckpts)
+            self.assertEqual(len(ckpts), 2)  # the best by val/loss, and last
+            self.assertEqual(trainer.limit_val_batches, 1.0)  # put back after the fit
+            trainer.test(trainer.lightning_module, trainer.val_dataloaders, ckpt_path="best")
+
+    def test_explicit_validation_arguments_conflict_with_the_schedule(self):
+        with self.assertRaises(ValueError):
+            make_trainer(RunConfig(dev=True, val_every=10), "zoo-test", accelerator="cpu", val_check_interval=5)
+        with self.assertRaises(ValueError):
+            RunConfig(val_every=-1)
+
+    def test_val_steps(self):
+        self.assertEqual(val_steps(10, 100), list(range(10, 101, 10)))
+        self.assertEqual(val_steps(10, 103), list(range(10, 91, 10)) + [103])
+        self.assertEqual(val_steps(10, 7), [7])
+        short = val_steps(10, 100, 0.5)
+        self.assertEqual(val_steps(10, 1000, 0.5)[: len(short) - 1], short[:-1])  # a longer run validates at the same early steps

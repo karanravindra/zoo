@@ -57,7 +57,7 @@ def clt(cfg: Config) -> None:
     seed_everything(cfg.seed, deterministic=cfg.deterministic)
     module = LitCLT(asdict(cfg))
     print(f"CLT: {sum(p.numel() for p in module.clt.parameters()) / 1e6:.1f}M parameters over {module.lm.n_layers} layers")
-    trainer = make_trainer(cfg, PROJECT, monitor="val/fvu", mode="min", val_check_interval=cfg.val_every, check_val_every_n_epoch=None)
+    trainer = make_trainer(cfg, PROJECT, monitor="val/fvu", mode="min")
     trainer.fit(module, CorpusData(cfg, module.gpt_cfg))
 
 

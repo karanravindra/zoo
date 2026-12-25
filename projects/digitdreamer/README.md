@@ -20,13 +20,14 @@ uv run projects/digitdreamer/cli.py sample <flow checkpoint>         # a grid of
 
 `cli.py <command> --help` lists a command's flags. The training commands take every config field as a flag; add
 `--wandb offline` for no network, `--dev` for a throwaway run with no logging or checkpoints, `--ema 0.999` for averaged
-weights, and `--lr-schedule constant` for no decay.
+weights, and `--lr-schedule constant` for no decay. Both stages validate once per epoch; `--val-every 200` does it every 200
+optimizer steps instead, and at the last step (the shared `RunConfig` flag; see `projects/CLAUDE.md`).
 
 | Command | What it does |
 | --- | --- |
 | `prepare` | Downloads and caches MNIST. |
-| `ae` | Stage 1. Trains the autoencoder. Logs `train/mse`, `val/` and `test/` MSE, PSNR, SSIM and `mse_global` (the MSE with the detail half of the latent masked), and a reconstruction grid every epoch. Checkpoints the best by `val/mse`. |
-| `flow` | Stage 2. Trains the flow on the frozen AE's latents (`--ae-ckpt` is required). Logs `train/loss`, `val/loss`, `test/loss` and a class-by-sample grid every epoch (rows = digits 0-9). Checkpoints the best by `val/loss`. |
+| `ae` | Stage 1. Trains the autoencoder. Logs `train/mse`, `val/` and `test/` MSE, PSNR, SSIM and `mse_global` (the MSE with the detail half of the latent masked), and a reconstruction grid at every validation. Checkpoints the best by `val/mse`. |
+| `flow` | Stage 2. Trains the flow on the frozen AE's latents (`--ae-ckpt` is required). Logs `train/loss`, `val/loss`, `test/loss` and a class-by-sample grid at every validation (rows = digits 0-9). Checkpoints the best by `val/loss`. |
 | `sample` | Generates digit grids from a flow checkpoint. |
 
 Speed settings: `--channels-last` stores the convolution weights as NHWC (CUDA only; on by default, no effect on MPS or CPU), and

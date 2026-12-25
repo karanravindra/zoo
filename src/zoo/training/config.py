@@ -27,6 +27,8 @@ class RunConfig:
     compile: bool = True  # compile the model (see zoo.training.compile_); --no-compile for quick CPU checks
     num_workers: int = 4  # DataLoader workers
     log_every: int = 50  # steps between logged train metrics
+    val_every: int = 0  # optimizer steps between validations (and what runs with them: image grids, samples, the best checkpoint), plus one at the last step; 0 = once per epoch
+    val_growth: float = 0.0  # with val_every: validate again once the step count has grown by this fraction (but at least val_every steps later), so a long run validates less often as it goes; 0 = every val_every steps
     wandb: Literal["online", "offline", "disabled"] = "online"  # W&B mode; offline runs upload later with `wandb sync`
     name: str | None = None  # W&B run name
     group: str | None = None  # W&B group, e.g. the stage of a multi-stage project or a sweep's name
@@ -34,8 +36,26 @@ class RunConfig:
     csv: bool = True  # also write metrics.csv locally, a backup if W&B is unreachable
     dev: bool = False  # throwaway run: no W&B, no checkpoints, outputs in a temp dir deleted on exit
 
+    def __post_init__(self) -> None:
+        if self.val_every < 0 or self.val_growth < 0:
+            raise ValueError(f"val_every and val_growth cannot be negative (got {self.val_every}, {self.val_growth})")
+
     @classmethod
     def from_dict(cls, d: dict):
         """Rebuild from a saved config, ignoring keys the class no longer has (so old checkpoints keep loading)."""
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def val_steps(every: int, total: int, growth: float = 0.0) -> list[int]:
+    """The optimizer steps a run of `total` steps validates after (`RunConfig.val_every`, `val_growth`): `every` apart at first, then each
+    a `growth` fraction after the one before, and always the last. A point depends only on the ones before it, so it is the same in a run
+    of any length, and none falls within `every` steps of the last."""
+    if every < 1 or growth < 0:
+        raise ValueError(f"every must be at least 1 and growth at least 0 (got {every}, {growth})")
+    steps, s = [], 0
+    while (s := s + max(every, round(s * growth))) < total:
+        steps.append(s)
+    while steps and total - steps[-1] < every:
+        steps.pop()
+    return steps + [total]

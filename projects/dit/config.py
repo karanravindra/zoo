@@ -108,7 +108,7 @@ class Config(RunConfig):
 
     # --- sampling, also flags of `sample` (no retraining)
 
-    sample_steps: int = 50  # Euler steps for the sample grids logged each epoch
+    sample_steps: int = 50  # Euler steps for the sample grids logged at validation
     sampler: Literal["euler", "heun"] = "euler"  # heun is second order: twice the model evaluations per step (so half the steps cost the same)
     cfg_scale: float = 2.0  # guidance scale for those grids
     cfg_start: float = 0.0  # guidance is applied only for flow times in [cfg_start, cfg_end] (0 = pure noise, 1 = data): raising cfg_start switches it off at the noisiest steps, the guidance interval of Kynkaanniemi et al. 2024
@@ -125,7 +125,6 @@ class Config(RunConfig):
 
     # --- validation and logging
 
-    val_every: int = 1  # epochs between validations (val/loss, which picks the best checkpoint, is only updated then)
     sample_every: int = 1  # log the sample grid every this many validations (0 = never during training; the test grid is always logged)
     log_every: int = 50
 

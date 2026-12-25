@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from config import ARCH_FIELDS, Config
 from cut_cross_entropy import linear_cross_entropy
 from data import load_tokenizer
-from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import WandbLogger
 from model import Llama
 
@@ -56,24 +55,6 @@ def to_float8(net: Llama, recipe: str) -> None:
         return isinstance(mod, nn.Linear) and mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and not fqn.endswith("gate")
 
     convert_to_float8_training(net.blocks, config=Float8LinearConfig.from_recipe_name(recipe), module_filter_fn=eligible)
-
-
-class ValSchedule(Callback):
-    """Validates after the given optimizer steps and no others. Lightning asks at the end of every batch whether to validate (the trainer is
-    built with `val_check_interval` of one optimizer step) and skips it while `limit_val_batches` is 0, so this sets that after each batch."""
-
-    def __init__(self, steps: list[int]):
-        self.steps = frozenset(steps)
-        self.limit: int | float = 1.0
-
-    def on_train_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        self.limit = trainer.limit_val_batches  # what the run asked for, put back at the end
-
-    def on_train_batch_end(self, trainer: L.Trainer, pl_module: L.LightningModule, outputs, batch, batch_idx: int) -> None:
-        trainer.limit_val_batches = self.limit if trainer.global_step in self.steps else 0
-
-    def on_train_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        trainer.limit_val_batches = self.limit
 
 
 class LitGPT(L.LightningModule):

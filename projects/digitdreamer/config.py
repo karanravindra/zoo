@@ -50,7 +50,7 @@ class FlowConfig(RunConfig):
     lr: float = 1e-3  # peak of the schedule
     weight_decay: float = 0.0  # AdamW
     class_dropout: float = 0.1  # chance of dropping the label to "null", which enables classifier-free guidance
-    sample_steps: int = 50  # Euler steps for the sample grids logged each epoch
+    sample_steps: int = 50  # Euler steps for the sample grids logged at each validation
     cfg_scale: float = 2.0  # guidance scale for those grids
     epochs: int = 20
     ema: float = 0.999  # decay of the weight average; validation, samples and the sampler use it

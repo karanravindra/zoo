@@ -13,11 +13,10 @@ from cut_cross_entropy import linear_cross_entropy
 from data import IM_END, load_tokenizer
 from loading import load_scoring_model
 from model import Llama
-from pretrain import ValSchedule
 from posttrain.sft_data import IGNORE, SFT_DATA, special_id
 from torch.utils.data import DataLoader, Dataset
 
-from zoo.training import compile_, make_scheduler, make_trainer
+from zoo.training import ValSchedule, compile_, make_scheduler, make_trainer
 from zoo.utils.device import seed_everything
 
 
@@ -145,6 +144,8 @@ def train_sft(cfg: SFTConfig) -> None:
     reader = is_reader_data(cfg, data)
     if reader and cfg.ema:
         raise ValueError("reader SFT snapshots require --ema 0 (live weights)")
+    if reader and cfg.val_every:
+        raise ValueError("reader SFT validates at fixed fractions of the run (reader_steps), so --val-every does not apply")
     base = load_scoring_model(Path(cfg.base_ckpt), "cpu")
     if (data["tokenizer"], data["vocab_size"]) != (base.cfg.tokenizer, base.cfg.vocab_size):
         raise ValueError("SFT data and checkpoint must use the same tokenizer and vocabulary")
@@ -163,9 +164,7 @@ def train_sft(cfg: SFTConfig) -> None:
                        generator=torch.Generator().manual_seed(cfg.seed), **kwargs)
     val = DataLoader(AssistantTurns(data["val"], width, base.cfg.eot_id), **kwargs)
     callbacks = ([ReaderValidation()] + ([] if cfg.dev else [ReaderSnapshots()])) if reader else []
-    validation = dict(val_check_interval=1, check_val_every_n_epoch=None) if reader else {}
-    trainer = make_trainer(cfg, "gpt", stage="sft", monitor="val/loss", devices=1,
-                           callbacks=callbacks, **validation)
+    trainer = make_trainer(cfg, "gpt", stage="sft", monitor="val/loss", devices=1, callbacks=callbacks)
     for logger in trainer.loggers:
         logger.log_hyperparams({"data_sha256": digest, "train_examples": len(train.dataset), "val_examples": len(val.dataset)})
     trainer.fit(module, train, val)

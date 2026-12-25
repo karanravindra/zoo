@@ -27,6 +27,7 @@ from model import Llama, MoE, mlp_layer
 from prep import prepare
 
 from zoo.data.text import write_token_corpus
+from zoo.training import ValSchedule
 
 
 def moe_cfg(**kw) -> Config:
@@ -1117,7 +1118,7 @@ class ValScheduleTests(unittest.TestCase):
             best = ModelCheckpoint(dirpath=d, monitor="val/loss", mode="min", save_last=True)  # as in make_trainer: it needs val/loss at every validation it sees
             trainer = L.Trainer(
                 max_steps=max_steps, accumulate_grad_batches=2, val_check_interval=2, check_val_every_n_epoch=None, limit_val_batches=0.5,
-                callbacks=[pretrain.ValSchedule(steps), best], logger=False, enable_progress_bar=False, enable_model_summary=False, accelerator="cpu",
+                callbacks=[ValSchedule(steps), best], logger=False, enable_progress_bar=False, enable_model_summary=False, accelerator="cpu",
             )  # fmt: skip
             trainer.fit(Tiny(), DataLoader(data, batch_size=1), DataLoader(data, batch_size=10), ckpt_path=ckpt_path)
             self.assertEqual(trainer.limit_val_batches, 0.5)  # put back for whatever runs after the fit

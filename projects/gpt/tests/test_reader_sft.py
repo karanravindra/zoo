@@ -82,10 +82,11 @@ class ReaderSFTTests(unittest.TestCase):
     def test_snapshots_and_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             test_snapshots(Path(directory))
-        trainer = SimpleNamespace(estimated_stepping_batches=4000, limit_val_batches=1.0, global_step=400)
+        trainer = SimpleNamespace(estimated_stepping_batches=4000, limit_val_batches=1.0, global_step=399)
         callback = ReaderValidation()
         callback.on_fit_start(trainer, None)
         callback.on_train_start(trainer, None)
+        trainer.global_step = 400  # the batch's optimizer step lands on the schedule
         callback.on_train_batch_end(trainer, None, None, None, 0)
         self.assertEqual(trainer.limit_val_batches, 1.0)
         trainer.global_step = 401

@@ -100,7 +100,7 @@ def train(cfg: Config) -> None:
         inputs += (torch.zeros(b, len(cfg.tag_vocab)),)
     summary(module.dit, input_data=inputs, device="cpu", depth=1)
 
-    trainer = make_trainer(cfg, PROJECT, stage=cfg.cond, monitor="val/loss", mode="min", check_val_every_n_epoch=cfg.val_every)
+    trainer = make_trainer(cfg, PROJECT, stage=cfg.cond, monitor="val/loss", mode="min")
     datamodule = LatentData(cfg, tags)
     trainer.fit(module, datamodule)
     # Score the test set once, with the checkpoint chosen on validation (a dev run keeps none: final weights).

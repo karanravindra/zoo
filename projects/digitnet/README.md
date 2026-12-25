@@ -18,6 +18,7 @@ uv run projects/digitnet/cli.py train --epochs 20 --lr 1e-3 --name lr1e-3   # ev
 uv run projects/digitnet/cli.py train --lr-schedule constant --ema 0.999     # no lr decay, EMA weights for val/test
 uv run projects/digitnet/cli.py train --wandb offline                       # no network; upload later with `wandb sync`
 uv run projects/digitnet/cli.py train --dev --epochs 1                      # throwaway: no W&B, no checkpoints
+uv run projects/digitnet/cli.py train --val-every 50                       # validate every 50 steps (and at the last) instead of once per epoch
 ```
 
 Files:

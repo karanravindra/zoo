@@ -6,8 +6,8 @@ which costs seconds."""
 import importlib
 
 _EXPORTS = {
-    "EMA": "callbacks", "ParamStatsMonitor": "callbacks", "ThroughputMonitor": "callbacks",
-    "RunConfig": "config",
+    "EMA": "callbacks", "ParamStatsMonitor": "callbacks", "ThroughputMonitor": "callbacks", "ValSchedule": "callbacks",
+    "RunConfig": "config", "val_steps": "config",
     "BatchedMuon": "optim", "JointOptimizer": "optim", "muon_class": "optim",
     "load_module": "media", "log_images": "media",
     "make_scheduler": "schedule",

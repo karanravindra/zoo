@@ -19,7 +19,7 @@ from config import AEConfig, FlowConfig
 from zoo import data
 from zoo.training import channels_last_, compile_, log_images, make_scheduler
 
-SAMPLES_PER_CLASS = 10  # in the sample grids logged each epoch
+SAMPLES_PER_CLASS = 10  # in the sample grids logged at each validation
 
 
 def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -> torch.Tensor:

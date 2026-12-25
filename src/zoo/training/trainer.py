@@ -16,7 +16,12 @@ from lightning.pytorch.callbacks import Callback, LearningRateMonitor, ModelChec
 from lightning.pytorch.loggers import CSVLogger, WandbLogger
 
 from zoo.paths import runs_root
-from zoo.training.callbacks import EMA, ParamStatsMonitor, ThroughputMonitor
+from zoo.training.callbacks import (
+    EMA,
+    ParamStatsMonitor,
+    ThroughputMonitor,
+    ValSchedule,
+)
 from zoo.training.config import RunConfig
 
 
@@ -88,7 +93,9 @@ def make_trainer(
     Layout: `checkpoints/` (best by `monitor` if given, plus `last.ckpt`), `config.json`, `csv/metrics.csv` and
     W&B's own `wandb/` files. The W&B project is `project`, the group is `cfg.group` (or `stage`).
     With `cfg.dev` nothing is logged or kept: no W&B, no checkpoints, outputs in a temp dir deleted on exit.
-    `cfg.ema > 0` adds the `EMA` callback. Extra keyword arguments go to `Trainer` (e.g. `val_check_interval`, `devices`, `strategy`).
+    `cfg.ema > 0` adds the `EMA` callback. `cfg.val_every > 0` adds a `ValSchedule` (validation after `val_steps` of the run instead of once
+    per epoch), unless `callbacks` holds one with its own steps; either way the trainer asks after every batch, so don't pass
+    `val_check_interval` or `check_val_every_n_epoch` with it. Extra keyword arguments go to `Trainer` (e.g. `devices`, `strategy`).
     It also sets torch's float32 matmul precision from `cfg.matmul_precision` (process-wide), and cuDNN's autotuner from
     `cfg.benchmark`, which `cfg.deterministic` overrides."""
     torch.set_float32_matmul_precision(cfg.matmul_precision)
@@ -96,6 +103,13 @@ def make_trainer(
     callbacks = list(callbacks or [])
     if cfg.ema > 0 and not any(isinstance(c, EMA) for c in callbacks):
         callbacks.append(EMA(cfg.ema, fast=getattr(cfg, "fast_ema", False)))
+    if cfg.val_every and not any(isinstance(c, ValSchedule) for c in callbacks):
+        callbacks.append(ValSchedule(every=cfg.val_every, growth=cfg.val_growth))
+    if any(isinstance(c, ValSchedule) for c in callbacks):
+        if clash := {"val_check_interval", "check_val_every_n_epoch"} & trainer_kwargs.keys():
+            raise ValueError(f"{sorted(clash)} conflict with the validation schedule (--val-every or a ValSchedule callback)")
+        trainer_kwargs["val_check_interval"] = 1  # asked after every batch; the ValSchedule opens it on the scheduled optimizer steps
+        trainer_kwargs["check_val_every_n_epoch"] = None  # counted across epochs
     callbacks += [ThroughputMonitor(cfg.log_every), ParamStatsMonitor(cfg.log_every)]
 
     if cfg.dev:

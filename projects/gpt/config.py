@@ -12,7 +12,7 @@ from typing import Literal, get_args
 
 from tyro.conf import Positional
 
-from zoo.training import RunConfig
+from zoo.training import RunConfig, val_steps
 
 Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada", "copa", "winogrande", "story_cloze", "cbt_cn", "cbt_ne", "lama", "synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
@@ -341,14 +341,9 @@ class Config(RunConfig):
 
     @property
     def val_steps(self) -> list[int]:
-        """The optimizer steps that are validated, and always the last: `val_every` apart at first, then each a `val_growth` fraction
-        after the one before. A point depends only on the ones before it, so it is the same in a run of any length."""
-        steps, s = [], 0
-        while (s := s + max(self.val_every, round(s * self.val_growth))) < self.max_steps:
-            steps.append(s)
-        while steps and self.max_steps - steps[-1] < self.val_every:  # no second validation within val_every steps of the last
-            steps.pop()
-        return steps + [self.max_steps]
+        """The optimizer steps that are validated, and always the last (`zoo.training.val_steps`): `val_every` apart at first, then each a
+        `val_growth` fraction after the one before. A point depends only on the ones before it, so it is the same in a run of any length."""
+        return val_steps(self.val_every, self.max_steps, self.val_growth)
 
 
 @dataclass(frozen=True)

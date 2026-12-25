@@ -111,7 +111,7 @@ def resume_state(cfg: Config, n_windows: int) -> tuple[dict, list[dict]]:
 
 def pretrain(cfg: Config) -> None:
     from datamodule import GPTData
-    from pretrain import LitGPT, ValSchedule
+    from pretrain import LitGPT
     from torchinfo import summary
 
     from zoo.training import make_trainer
@@ -180,8 +180,7 @@ def pretrain(cfg: Config) -> None:
     summary(module.net, input_data=torch.zeros(1, cfg.block_size, dtype=torch.long), device="cpu", depth=2)
 
     trainer = make_trainer(
-        cfg, PROJECT, stage="pretrain", monitor="val/loss", mode="min", callbacks=[ValSchedule(val_steps)],
-        val_check_interval=cfg.grad_accum, check_val_every_n_epoch=None,  # asked after every optimizer step (in micro-batches, across epochs); ValSchedule says when to
+        cfg, PROJECT, stage="pretrain", monitor="val/loss", mode="min",  # validates after cfg.val_steps (--val-every, --val-growth)
         accumulate_grad_batches=cfg.grad_accum,
         devices=cfg.devices, strategy="ddp" if cfg.devices > 1 else "auto",
     )  # fmt: skip

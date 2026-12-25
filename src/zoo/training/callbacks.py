@@ -1,11 +1,15 @@
-"""Lightning callbacks: EMA of the weights, steps/s, gradient and weight statistics."""
+"""Lightning callbacks: EMA of the weights, the validation schedule, steps/s, gradient and weight statistics."""
 
 from __future__ import annotations
+
+import math
+from collections.abc import Iterable
 
 import lightning as L
 import torch
 from lightning.pytorch.callbacks import Callback
 
+from zoo.training.config import val_steps
 from zoo.training.stats import ParamStats, Throughput
 
 
@@ -131,6 +135,39 @@ class EMA(Callback):
         params, buffers = self._tensors(module)
         with torch.no_grad():
             torch._foreach_copy_(params + buffers, [t.to(params[0].device) for t in self.shadow])
+
+
+class ValSchedule(Callback):
+    """Validates after the given optimizer steps and no others: `steps`, or with `every` the `val_steps(every, total, growth)` of the run,
+    whose length Lightning knows at the start of the fit. `make_trainer` adds one for `cfg.val_every` and builds the trainer to ask after
+    every batch (`val_check_interval=1`, counted across epochs); Lightning skips a validation while `limit_val_batches` is 0, so this sets
+    that after each batch, open only on the batch whose optimizer step lands on the schedule (not the other micro-batches of an accumulated
+    step: a fixed interval in micro-batches drifts off the steps once an epoch's batches are not a multiple of the accumulation). The step
+    counter is the trainer's, so a resumed run keeps its schedule."""
+
+    def __init__(self, steps: Iterable[int] = (), every: int = 0, growth: float = 0.0):
+        self.steps = frozenset(steps)
+        self.every, self.growth = every, growth
+        self.limit: int | float = 1.0
+        self._step = 0  # the trainer's global step at the last batch: it moves only when the optimizer steps
+
+    def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        if self.every:
+            total = trainer.estimated_stepping_batches
+            if math.isinf(total):
+                raise ValueError("--val-every needs a run of known length: set --epochs or --max-steps")
+            self.steps = frozenset(val_steps(self.every, int(total), self.growth))
+
+    def on_train_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        self.limit = trainer.limit_val_batches  # what the run asked for, put back at the end
+        self._step = trainer.global_step  # nonzero when resuming
+
+    def on_train_batch_end(self, trainer: L.Trainer, pl_module: L.LightningModule, outputs, batch, batch_idx: int) -> None:
+        stepped, self._step = trainer.global_step != self._step, trainer.global_step
+        trainer.limit_val_batches = self.limit if stepped and trainer.global_step in self.steps else 0
+
+    def on_train_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        trainer.limit_val_batches = self.limit
 
 
 class ThroughputMonitor(Callback):

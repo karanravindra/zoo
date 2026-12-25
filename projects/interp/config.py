@@ -26,7 +26,7 @@ class Config(RunConfig):
     precision: str = "32-true"  # the CLT is small and FVU needs the precision; the GPT's own matmuls follow it
     compile: bool = False  # TopK + dense decode: not worth compiling
     num_workers: int = 2
-    val_every: int = 500  # steps between validations
+    val_every: int = 500  # optimizer steps between validations, plus one at the last step
     val_windows: int = 64  # fixed validation windows
     log_every: int = 25
     group: str | None = "clt"
