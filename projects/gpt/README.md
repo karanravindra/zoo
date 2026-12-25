@@ -128,6 +128,47 @@ Notes:
   A short run cannot show the effect: two identical bf16 runs (4 layers, the width rule's LR, same seed) ended 2,000 steps at validation losses 4.85 and 4.52. Compare at the full length, at an LR below the rule's, against a repeat of the bf16 run for the noise.
 - **Multi-GPU.** `--devices N` trains with DDP. It is wired up but not yet tried.
 
+### Corpus manifests and new training stages
+
+`corpus_manifest.py` freezes the encoded artifacts and checks conservative one-pass mixture capacity.
+Its JSON spec has `target_tokens` (default 50 billion) and `sources`, mapping each source name to
+`root`, `revision`, `license` and `category`. Each source root needs `tokenizer.json` and `train` and
+`validation` splits with `meta.json`, token shards and a nonempty `groups.json` list of unique,
+globally comparable provenance group IDs supplied by the data builder.
+
+Example spec shape (use the actual encoded corpus root and provenance):
+
+```json
+{"target_tokens": 50000000000, "sources": {"fineweb-edu": {"root": "/mnt/ai/zoo/data/gpt/tokens/base-16384/fineweb-edu", "revision": "…", "license": "…", "category": "web"}}}
+```
+
+```bash
+uv run projects/gpt/corpus_manifest.py build --spec <spec.json> --out <new-manifest.json>
+uv run projects/gpt/corpus_manifest.py verify --manifest <manifest.json> --spec <spec.json> --mix fineweb-edu=1 --vocab-size 16384 --block-size 2048 --global-batch 16384 --max-steps 100
+```
+
+Build refuses to overwrite a manifest. Verification hashes the tokenizer, metadata, group declarations
+and shards, checks source identities, declared group overlap and duplicate training shards, and checks
+both the manifest target and requested budget against one-pass capacity. A parent can be checked with
+`--parent-ckpt <checkpoint>`; its saved manifest must remain accessible and identity-matched. Provenance
+groups are declarations, **not** semantic deduplication or benchmark-decontamination guarantees.
+Existing download/encode commands do not by themselves establish those group declarations; supply them
+from a suitable data builder before manifesting.
+The verify `--vocab-size` must match the encoded tokenizer directory; this example uses 16,384.
+
+The preparation CLI is also directly available as `uv run --group gpt projects/gpt/prepare.py --help`;
+it parses its local `ImportSources` command, separate from `cli.py`. FineWeb-Edu's `sample-100BT`
+contains the `sample-10BT` config used by `fineweb-edu` and `fineweb-edu-5b`; do not mix these nested sources.
+The existing source preparation CLI includes `download --source fineweb-edu-100bt` as well as
+`fineweb-edu-5b`, `fineweb-edu`, `wiki`, `code`, `math`, `books` and `chat`; `tokenizer` and `encode`
+then prepare tokenizer sets and shards as described above. These commands may download or write substantial data.
+Standard Hugging Face downloads do not provide provenance `groups.json`; encode only copies declarations
+when a suitable source builder has supplied them.
+Separately, `context_documents.py --output <new.jsonl> --count 24 --seed 0` is an optional local synthetic
+prose pilot: at most 48 short documents across three families and two patterns per family, with provenance.
+It never overwrites its output and is deliberately repetitive, not a large-run corpus generator or an
+integrated source-preparation pipeline.
+
 ## Evaluation
 
 ### Offline development diagnostics

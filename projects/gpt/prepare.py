@@ -23,8 +23,12 @@ tokens and loss cover the same stream); the byte count is the document text only
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import shutil
+import sqlite3
+import unicodedata
+from contextlib import ExitStack
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import islice, takewhile
@@ -68,6 +72,7 @@ FINEWEB_EDU = Source("HuggingFaceFW/fineweb-edu", name="sample-10BT", val_docs=5
 SOURCES: dict[str, Source] = {
     "fineweb-edu": FINEWEB_EDU,
     "fineweb-edu-5b": FINEWEB_EDU,  # the same stream, so the same validation documents and the same first training documents, kept apart so that a longer download (`--tokens`) leaves `fineweb-edu` and the sizes encoded from it alone
+    "fineweb-edu-100bt": Source("HuggingFaceFW/fineweb-edu", name="sample-100BT", val_docs=5000),
     "wiki": Source("wikimedia/wikipedia", name="20231101.en", shuffle=True, min_chars=1000, render=lambda r: f"{r['title']}\n\n{r['text']}", decontaminate=True),
     "code": Source("codeparrot/codeparrot-clean", text="content", min_chars=200),  # Python files from GitHub
     "math": Source("HuggingFaceTB/finemath", name="finemath-4plus"),
@@ -81,13 +86,15 @@ def parse_mix(spec: str) -> dict[str, float]:
     mix: dict[str, float] = {}
     for part in filter(None, (p.strip() for p in spec.split(","))):
         name, _, w = part.partition("=")
-        if name not in SOURCES:
+        if name not in SOURCES and not (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) and (raw_dir(name) / "meta.json").is_file()):
             raise SystemExit(f"unknown source {name!r}: one of {', '.join(SOURCES)}")
         mix[name] = float(w) if w else 1.0
         if mix[name] <= 0:
             raise SystemExit(f"weight of {name} must be positive, not {mix[name]}")
     if not mix:
         raise SystemExit("the mix is empty")
+    if "fineweb-edu-100bt" in mix and ({"fineweb-edu", "fineweb-edu-5b"} & mix.keys()):
+        raise SystemExit("FineWeb-Edu sample-10BT is nested in sample-100BT; do not mix them")
     return mix
 
 
@@ -270,6 +277,8 @@ def raw_shards(source: str, split: str) -> list[Path]:
 
 def download_source(cfg: DownloadConfig) -> None:
     source, root = SOURCES[cfg.source], raw_root(cfg.source)
+    if cfg.source == "fineweb-edu-100bt":
+        raise SystemExit("Use the audited local manifest importer in prepare.py for fineweb-edu-100bt; the legacy downloader cannot pin its revision.")
     if not cfg.force and (root / "current").is_symlink() and (raw_dir(cfg.source) / "meta.json").is_file():
         print(f"{raw_dir(cfg.source)} already downloaded (use --force to download again)")
         return
@@ -358,7 +367,7 @@ def train_tokenizers(cfg: TokenizerConfig) -> None:
         tok = gt.Tokenizer(path)
         assert tok.vocab_size == size and all(int(tok.encode(s)[0]) == i for s, i in special_ids.items())
         rates[str(size)] = {}
-        for name in SOURCES:
+        for name in dict.fromkeys([*SOURCES, *weights]):
             if not (raw_dir(name) / "meta.json").is_file():
                 continue
             n = sum(len(c) for c in token_chunks(tok, raw_shards(name, "validation"), special_ids[EOT]))
@@ -381,6 +390,10 @@ def encode_source(cfg: EncodeConfig) -> None:
     sizes = list(cfg.vocab) or tmeta["sizes"]
     names = list(cfg.sources) or [n for n in SOURCES if (raw_dir(n) / "meta.json").is_file()]
     special_ids, eot_id = tmeta["special_tokens"], tmeta["special_tokens"][EOT]
+    for name in names:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
+            raise SystemExit(f"invalid source name {name!r}")
+        load_raw_meta(name)
     for size in sizes:
         if size not in tmeta["sizes"]:
             raise SystemExit(f"{cfg.tokenizer} has sizes {tmeta['sizes']}, not {size}")
@@ -397,9 +410,164 @@ def encode_source(cfg: EncodeConfig) -> None:
             shutil.copyfile(tok_dir / f"tokenizer-{size}.json", tmp / "tokenizer.json")
             for split in ("train", "validation"):
                 info = raw[split]
-                extra = {"num_docs": info["docs"], "num_bytes": info["bytes"], "eot_id": eot_id, "special_tokens": special_ids, "tokens_include_eot": True, "source": name, "tokenizer": cfg.tokenizer}
+                extra = {"num_docs": info["docs"], "num_bytes": info["bytes"], "eot_id": eot_id, "special_tokens": special_ids, "tokens_include_eot": True, "source": name, "tokenizer": cfg.tokenizer, "source_metadata": raw}
                 write_token_corpus(token_chunks(tok, raw_shards(name, split), eot_id), tmp, split, size, shard_tokens=cfg.shard_tokens, extra_meta=extra)
+                groups = raw_dir(name) / split / "groups.json"
+                if groups.is_file():
+                    shutil.copyfile(groups, tmp / split / "groups.json")
                 meta = json.loads((tmp / split / "meta.json").read_text())
                 print(f"{cfg.tokenizer}-{size}/{name}/{split}: {meta['length']:,} tokens in {len(meta['shards'])} shards, {info['bytes']:,} bytes ({meta['length'] / info['bytes']:.3f} tokens/byte)")
             shutil.rmtree(out, ignore_errors=True)
             tmp.rename(out)
+
+
+@dataclass
+class ImportSources:
+    """Import audited local JSONL sources from a JSON manifest.
+
+    Sources specify name, category, revision, license, and files [{path, sha256}].
+    Rows have text and a globally meaningful group plus provenance fields. Optional
+    protected files have the same path/hash format and rows containing text.
+    Paths are relative to the manifest. Group identities must join related works.
+    Exact normalized matching is not a substitute for a near-duplicate audit.
+    """
+
+    manifest: Path  # source inventory
+    seed: str = "gpt-source-v1"  # group split salt
+    validation_fraction: float = 0.01  # fraction of groups held out
+    shard_mb: int = 64  # approximate raw shard size
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _normalized_hash(text: str) -> str:
+    for s in SPECIALS:
+        text = text.replace(s, "")
+    return hashlib.sha256(" ".join(unicodedata.normalize("NFKC", text).casefold().split()).encode()).hexdigest()
+
+
+def _rows(path: Path) -> Iterator[dict]:
+    with path.open(encoding="utf-8") as f:
+        for line_no, line in enumerate(f, 1):
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                    raise ValueError("expected an object with string text")
+            except ValueError as e:
+                raise ValueError(f"{path}:{line_no}: {e}") from e
+            yield row
+
+
+def import_sources(cfg: ImportSources) -> None:
+    """Import all sources together for cross-source exact deduplication."""
+    if not 0 < cfg.validation_fraction < 1 or cfg.shard_mb < 1 or not cfg.seed:
+        raise ValueError("validation_fraction must be in (0, 1), shard_mb positive, seed nonempty")
+    path = cfg.manifest.resolve()
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    sources = manifest.get("sources")
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("manifest needs a nonempty sources list")
+    names = [s.get("name") for s in sources]
+    if any(not isinstance(n, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", n) for n in names) or len(set(names)) != len(names):
+        raise ValueError("source names must be unique safe identifiers")
+    if any((raw_root(n) / "current").is_symlink() or (raw_root(n) / "meta.json").exists() for n in names):
+        raise ValueError("refusing to overwrite an existing raw source")
+    categories = {"fineweb-edu", "books", "reference", "documentation-qa", "code", "synthetic"}
+    for s in sources:
+        if s.get("category") not in categories or not s.get("license") or not isinstance(s.get("revision"), str) or s["revision"].lower() in {"", "main", "master", "latest"} or not s.get("files"):
+            raise ValueError(f"{s['name']}: category, license, immutable revision and files required")
+    for entry in [f for s in sources for f in s["files"]] + manifest.get("protected", []):
+        p = (path.parent / entry["path"]).resolve()
+        if not re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")) or _sha256_file(p) != entry["sha256"]:
+            raise ValueError(f"missing or mismatched sha256: {p}")
+
+    def split(row: dict) -> str:
+        group = row.get("group")
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("each source row needs a nonempty globally meaningful group")
+        h = hashlib.sha256((cfg.seed + "\0" + group).encode()).digest()
+        return "validation" if int.from_bytes(h[:8], "big") < int(cfg.validation_fraction * 2**64) else "train"
+
+    with ExitStack() as stack:
+        stages = {n: stack.enter_context(staged_build(raw_root(n))) for n in names}
+        db = sqlite3.connect(stages[names[0]] / "overlap.sqlite")
+        stack.callback(db.close)
+        db.execute("CREATE TABLE protected (hash TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE evaluation (hash TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE seen (hash TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE groups (source TEXT, split TEXT, id TEXT, PRIMARY KEY (source, split, id))")
+        for entry in manifest.get("protected", []):
+            for row in _rows((path.parent / entry["path"]).resolve()):
+                db.execute("INSERT OR IGNORE INTO evaluation VALUES (?)", (_normalized_hash(row["text"]),))
+        # Reserve validation before train, irrespective of manifest order.
+        for s in sources:
+            for entry in s["files"]:
+                for row in _rows((path.parent / entry["path"]).resolve()):
+                    if split(row) == "validation":
+                        db.execute("INSERT OR IGNORE INTO protected VALUES (?)", (_normalized_hash(row["text"]),))
+        db.commit()
+        for s in sources:
+            name, stage = s["name"], stages[s["name"]]
+            writers = {part: TextShards(stage / part, cfg.shard_mb << 20) for part in ("train", "validation")}
+            pending = {part: [] for part in writers}
+            sizes = dict.fromkeys(writers, 0)
+            dropped = {"empty": 0, "protected": 0, "duplicate": 0}
+            with (stage / "provenance.jsonl").open("w", encoding="utf-8") as provenance:
+                for entry in s["files"]:
+                    for line_no, row in enumerate(_rows((path.parent / entry["path"]).resolve()), 1):
+                        text = row["text"]
+                        cleaned = text
+                        for special in SPECIALS:
+                            cleaned = cleaned.replace(special, "")
+                        if not cleaned.strip():
+                            dropped["empty"] += 1
+                            continue
+                        part, digest = split(row), _normalized_hash(text)
+                        if db.execute("SELECT 1 FROM evaluation WHERE hash=?", (digest,)).fetchone() or (part == "train" and db.execute("SELECT 1 FROM protected WHERE hash=?", (digest,)).fetchone()):
+                            dropped["protected"] += 1
+                            continue
+                        if db.execute("SELECT 1 FROM seen WHERE hash=?", (digest,)).fetchone():
+                            dropped["duplicate"] += 1
+                            continue
+                        db.execute("INSERT INTO seen VALUES (?)", (digest,))
+                        db.execute("INSERT OR IGNORE INTO groups VALUES (?, ?, ?)", (name, part, row["group"]))
+                        pending[part].append(text)
+                        sizes[part] += len(text.encode("utf-8"))
+                        if sizes[part] >= cfg.shard_mb << 20:
+                            writers[part].add(pending[part])
+                            pending[part].clear()
+                            sizes[part] = 0
+                        provenance.write(json.dumps({"split": part, "input": entry["path"], "row": line_no, "sha256_normalized": digest, "metadata": {k: v for k, v in row.items() if k != "text"}}, ensure_ascii=False) + "\n")
+            for part in writers:
+                writers[part].add(pending[part])
+                groups = db.execute("SELECT id FROM groups WHERE source=? AND split=? ORDER BY id", (name, part))
+                with (stage / part / "groups.json").open("w", encoding="utf-8") as out:
+                    out.write("[")
+                    first = True
+                    for (group,) in groups:
+                        if not first:
+                            out.write(",")
+                        json.dump(group, out, ensure_ascii=False)
+                        first = False
+                    out.write("]\n")
+                if first:
+                    raise ValueError(f"{name}/{part} has no retained groups; adjust the inputs or split")
+            files = lambda t: {"docs": t.docs, "bytes": t.bytes, "files": [str(p.relative_to(stage)) for p in t.paths]}  # noqa: E731
+            write_json(stage / "meta.json", {"source": name, "category": s["category"], "revision": s["revision"], "license": s["license"], "source_manifest": manifest, "manifest_sha256": _sha256_file(path), "split_seed": cfg.seed, "validation_fraction": cfg.validation_fraction, "matching": "NFKC casefold whitespace normalized exact; no near-duplicate checks", "dropped": dropped, "train": files(writers["train"]), "validation": files(writers["validation"])})
+        db.close()
+        (stages[names[0]] / "overlap.sqlite").unlink()
+        for name in names:
+            publish_build(raw_root(name), stages[name])
+    print(f"Imported {', '.join(names)}. Near-duplicate and benchmark audits remain required.")
+
+
+if __name__ == "__main__":
+    import tyro
+
+    import_sources(tyro.cli(ImportSources))
