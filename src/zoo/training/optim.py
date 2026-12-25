@@ -153,6 +153,8 @@ class BatchedMuon(torch.optim.Optimizer):
                 self._step_bucket(group, params)
         return loss
 
+    _orthogonalize = staticmethod(newton_schulz_)  # a subclass can swap in its own kernel
+
     def _step_bucket(self, group: dict, params: list[Tensor]) -> None:
         lr, weight_decay, momentum = float(group["lr"]), group["weight_decay"], group["momentum"]
         grads = [p.grad for p in params]
@@ -164,7 +166,7 @@ class BatchedMuon(torch.optim.Optimizer):
             bufs.append(state["momentum_buffer"])
         torch._foreach_lerp_(bufs, grads, 1 - momentum)  # buf += (1 - momentum) (grad - buf)
         updates = torch._foreach_lerp(grads, bufs, momentum) if group["nesterov"] else bufs  # Nesterov: grad + momentum (buf - grad)
-        ortho = newton_schulz_(torch.stack(updates).to(_NS_DTYPE), group["ns_coefficients"], group["ns_steps"], group["eps"])  # (k, rows, cols), always a fresh tensor
+        ortho = self._orthogonalize(torch.stack(updates).to(_NS_DTYPE), group["ns_coefficients"], group["ns_steps"], group["eps"])  # (k, rows, cols), always a fresh tensor
         if weight_decay:
             if params[0].dtype == torch.float32:
                 torch._foreach_mul_(params, 1 - lr * weight_decay)

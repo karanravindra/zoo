@@ -6,6 +6,8 @@ latent tokens, each projected to `channels` numbers. `quantizer="none"` bounds t
 model); `"fsq"` rounds each channel to a few levels (discrete tokens, finite scalar quantization with a straight-through gradient).
 Decoder: the tokens are projected up and appended to one learned mask token per patch. A second ViT mixes them, then a spatial head
 upsamples the mask-token features and mixes across patch boundaries before projecting to RGB.
+With `num_reads > 0`, latents cross-attend to the same patch embeddings at intervals. The decoder writes codes to patch queries
+once, then mixes the patches in its last block. The remaining self-attention blocks operate on latents only.
 
 The latent is `num_tokens` x `channels` whatever the image size; only the patch grid grows with it. Position embeddings are one
 learned `pos_grid` x `pos_grid` grid, resized (antialiased when it shrinks) to each image's patch grid, so a model trained at 256 px
@@ -18,13 +20,17 @@ one backward pass trains the tokenizer on the generator terms and the discrimina
 
 from __future__ import annotations
 
+from typing import Literal
+
 import lightning as L
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.func import functional_call
 
+import mps_kernels as metal
 from config import AEConfig
+from mps_attention import attention as metal_attention
 from pgn import PGNLoss
 
 from rfid import FeatureStats, Inception, frechet_distance
@@ -233,22 +239,36 @@ def hf_power(recon: torch.Tensor, target: torch.Tensor, cutoff: float = 0.125) -
 class Bottleneck(nn.Module):
     """Tokens (..., C) before the bottleneck -> tokens in [-1, 1]. `fsq` snaps each channel to one of `levels[i]` values."""
 
-    def __init__(self, kind: str, levels: tuple[int, ...]):
+    def __init__(self, kind: str, levels: tuple[int, ...], mps_kernels: str = "off"):
         super().__init__()
         self.kind = kind
+        self.mps_kernels = mps_kernels
         if kind == "fsq":
             lv = torch.tensor(levels)
             self.register_buffer("levels", lv, persistent=False)  # follow from the config, so the state dict stays free of them
             self.register_buffer("half_width", lv // 2, persistent=False)
             self.register_buffer("basis", torch.cumprod(torch.tensor([1, *levels[:-1]]), 0), persistent=False)
+            if mps_kernels != "off":
+                # The FSQ bounds are constant. Avoid dispatching small operations every batch.
+                half, offset, shift = self._bounds()
+                self.register_buffer("bound", half, persistent=False)
+                self.register_buffer("offset", offset, persistent=False)
+                self.register_buffer("shift", shift, persistent=False)
+
+    def _bounds(self):
+        half = (self.levels - 1) * (1 - 1e-3) / 2
+        offset = (self.levels % 2 == 0).float() * 0.5
+        return half, offset, (offset / half).atanh()
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         z = z.float()
         if self.kind == "none":
             return z.tanh()
-        half = (self.levels - 1) * (1 - 1e-3) / 2
-        offset = (self.levels % 2 == 0).float() * 0.5
-        z = (z + (offset / half).atanh()).tanh() * half - offset
+        if metal.enabled(self.mps_kernels, z) and self.bound.dtype == torch.float32:
+            half, offset, shift = self.bound, self.offset, self.shift
+        else:
+            half, offset, shift = self._bounds()
+        z = (z + shift).tanh() * half - offset
         return (z + (z.round() - z).detach()) / self.half_width
 
     def to_indices(self, q: torch.Tensor) -> torch.Tensor:
@@ -256,14 +276,31 @@ class Bottleneck(nn.Module):
         return (digits * self.basis).sum(-1)
 
 
-class Block(nn.Module):
-    """Pre-norm transformer block with full self-attention; optionally RoPE on the attention, SwiGLU MLP and RMSNorm."""
+def add_norm(x: torch.Tensor, layer: nn.Module, branch: torch.Tensor | None = None, fast: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """The residual stream with `branch` added, and its norm (one fused Metal kernel when `fast`)."""
+    if fast:
+        return metal.norm(x, layer, branch)
+    x = x if branch is None else x + branch
+    return x, layer(x)
 
-    def __init__(self, dim: int, heads: int, mlp_ratio: float, swiglu: bool = False, rmsnorm: bool = False, moe: MoE | None = None):
+
+class Block(nn.Module):
+    """Pre-norm self- or cross-attention. Only the spatial side of a read/write gets RoPE."""
+
+    def __init__(self, dim: int, heads: int, mlp_ratio: float, swiglu: bool = False, rmsnorm: bool = False, moe: MoE | None = None,
+                 cross: Literal["read", "write"] | None = None, attn_impl: str = "sdpa", mps_kernels: str = "off"):
         super().__init__()
         self.heads = heads
         self.norm1 = make_norm(dim, rmsnorm)
-        self.qkv = nn.Linear(dim, 3 * dim)
+        self.cross = cross
+        self.attn_impl = attn_impl
+        self.mps_kernels = mps_kernels
+        if cross:
+            self.q = nn.Linear(dim, dim)
+            self.kv = nn.Linear(dim, 2 * dim)
+            self.memory_norm = make_norm(dim, rmsnorm)
+        else:
+            self.qkv = nn.Linear(dim, 3 * dim)
         self.proj = nn.Linear(dim, dim)
         self.norm2 = make_norm(dim, rmsnorm)
         if moe is not None:
@@ -273,13 +310,29 @@ class Block(nn.Module):
         else:
             self.mlp = nn.Sequential(nn.Linear(dim, int(dim * mlp_ratio)), nn.GELU(), nn.Linear(int(dim * mlp_ratio), dim))
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor] | None = None, stats: list | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor] | None = None, stats: list | None = None,
+                memory: torch.Tensor | None = None) -> torch.Tensor:
         b, n, c = x.shape
-        q, k, v = self.qkv(self.norm1(x)).view(b, n, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
+        fast = metal.enabled(self.mps_kernels, x)
+        _, h = add_norm(x, self.norm1, fast=fast)
+        if self.cross:
+            assert memory is not None
+            q = self.q(h).view(b, n, self.heads, c // self.heads).transpose(1, 2)
+            _, mem = add_norm(memory, self.memory_norm, fast=fast)
+            k, v = self.kv(mem).view(b, -1, 2, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
+        else:
+            q, k, v = self.qkv(h).view(b, n, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
         if rope is not None:
-            q, k = apply_rope(q, *rope), apply_rope(k, *rope)
-        x = x + self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, n, c))
-        h = self.norm2(x)
+            rotate = metal.rotate if fast and q.dtype == torch.bfloat16 and q.size(-1) == 64 else apply_rope
+            if self.cross != "read":
+                q = rotate(q, *rope)
+            if self.cross != "write":
+                k = rotate(k, *rope)
+        attend = metal_attention if self.attn_impl == "metal" else F.scaled_dot_product_attention
+        branch = self.proj(attend(q, k, v).transpose(1, 2).reshape(b, n, c))
+        x, h = add_norm(x, self.norm2, branch, fast)
+        if fast and isinstance(self.mlp, SwiGLU):
+            return x + metal.swiglu(h, self.mlp)
         return x + (self.mlp(h, stats) if isinstance(self.mlp, MoE) else self.mlp(h))
 
 
@@ -309,19 +362,30 @@ class Encoder(nn.Module):
         self.pos = _embedding(1, c.width, c.pos_grid, c.pos_grid)
         self.latents = _embedding(1, c.num_tokens, c.width)
         self.registers = _embedding(1, c.enc_registers, c.width) if c.enc_registers else None  # absent at 0, so older checkpoints load as they are
-        self.blocks = nn.ModuleList(Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "encoder", j)) for j in range(c.depth))
+        reads = {i * c.depth // c.num_reads for i in range(c.num_reads)}
+        self.blocks = nn.ModuleList(
+            Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "encoder", j),
+                  "read" if j in reads else None, c.attn_impl, c.mps_kernels)
+            for j in range(c.depth)
+        )
+        self.cross = bool(c.num_reads)
         self.norm = make_norm(c.width, c.rmsnorm)
         self.proj = nn.Linear(c.width, channels)
 
     def forward(self, x: torch.Tensor, stats: list | None = None) -> torch.Tensor:
         h, w = patch_grid(x.shape[-2:], self.patch_size)
-        t = self.patch_embed(x).flatten(2).transpose(1, 2) + grid_tokens(self.pos, h, w)
-        tokens = [t, self.latents.expand(len(t), -1, -1)] + ([self.registers.expand(len(t), -1, -1)] if self.registers is not None else [])  # patches | latents | registers
-        t = torch.cat(tokens, dim=1)
-        rope = rope_table(self.head_dim, h, w, t.shape[1] - h * w, t.device) if self.rope else None  # the latents and registers are not rotated
+        patches = self.patch_embed(x).flatten(2).transpose(1, 2) + grid_tokens(self.pos, h, w)
+        t = self.latents.expand(len(x), -1, -1)
+        if self.registers is not None:
+            t = torch.cat([t, self.registers.expand(len(x), -1, -1)], dim=1)
+        rope = rope_table(self.head_dim, h, w, 0 if self.cross else t.shape[1], t.device) if self.rope else None  # latents and registers are not rotated
+        if not self.cross:
+            t = torch.cat([patches, t], dim=1)
         for block in self.blocks:
-            t = block(t, rope, stats)
-        return self.proj(self.norm(t[:, h * w : h * w + self.num_tokens]))  # the latent slots (B, K, channels), before the bottleneck; the registers' outputs are dropped
+            spatial = block.cross or not self.cross  # latent-only blocks have no positions to rotate
+            t = block(t, rope if spatial else None, stats, memory=patches)
+        start = 0 if self.cross else h * w
+        return self.proj(self.norm(t[:, start : start + self.num_tokens]))  # the latent slots (B, K, channels), before the bottleneck; the registers' outputs are dropped
 
 
 def refined(img: torch.Tensor, head: nn.Sequential, impl: str, training: bool) -> torch.Tensor:
@@ -360,9 +424,15 @@ class Decoder(nn.Module):
         self.mask = _embedding(1, 1, c.width)
         self.registers = _embedding(1, c.dec_registers, c.width) if c.dec_registers else None
         self.pos = _embedding(1, c.width, c.pos_grid, c.pos_grid)
-        self.blocks = nn.ModuleList(Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "decoder", j)) for j in range(c.depth))
+        self.cross = bool(c.num_reads)
+        self.blocks = nn.ModuleList(
+            Block(c.width, c.heads, c.mlp_ratio, c.swiglu, c.rmsnorm, make_moe(c, "decoder", j),
+                  "write" if self.cross and j == c.depth - 2 else None, c.attn_impl, c.mps_kernels)
+            for j in range(c.depth)
+        )
         self.norm = make_norm(c.width, c.rmsnorm)
         self.spatial_width = c.spatial_width
+        self.mps_kernels = c.mps_kernels
         self.out = (
             spatial_head(c.width, c.spatial_width, c.patch_size)
             if c.spatial_width
@@ -382,23 +452,39 @@ class Decoder(nn.Module):
     def forward(self, z: torch.Tensor, size, stats: list | None = None) -> torch.Tensor:
         h, w = patch_grid(size, self.patch_size)
         patches = (self.mask + grid_tokens(self.pos, h, w)).expand(len(z), -1, -1)  # one mask token per patch
-        tokens = [patches, self.proj(z.to(self.proj.weight.dtype)) + self.latent_pos] + ([self.registers.expand(len(z), -1, -1)] if self.registers is not None else [])  # patches | codes | registers
-        t = torch.cat(tokens, dim=1)
-        rope = rope_table(self.head_dim, h, w, t.shape[1] - h * w, t.device) if self.rope else None
+        t = self.proj(z.to(self.proj.weight.dtype)) + self.latent_pos
+        if self.registers is not None:
+            t = torch.cat([t, self.registers.expand(len(z), -1, -1)], dim=1)
+        rope = rope_table(self.head_dim, h, w, 0 if self.cross else t.shape[1], t.device) if self.rope else None  # latents and registers are not rotated
+        if not self.cross:
+            t = torch.cat([patches, t], dim=1)
+        spatial = not self.cross
         for block in self.blocks:
-            t = block(t, rope, stats)
+            if block.cross:
+                t = block(patches, rope, stats, memory=t)
+                spatial = True
+            else:
+                t = block(t, rope if spatial else None, stats)
         patches = self.norm(t[:, : h * w])
+        fast = metal.enabled(self.mps_kernels, patches)
         if self.spatial_width:
-            img = self.out(patches.reshape(len(z), h, w, -1).permute(0, 3, 1, 2))
+            grid = patches.reshape(len(z), h, w, -1).permute(0, 3, 1, 2)
+            img = metal.spatial(grid, self.out, self.mps_kernels) if fast else self.out(grid)
         else:
             rgb = self.out(patches).transpose(1, 2).reshape(len(z), -1, h, w)
             img = F.pixel_shuffle(rgb, self.patch_size)
-        return img if self.refine is None else refined(img, self.refine, self.refine_impl, self.training)
+        if self.refine is None:
+            return img
+        if fast and self.refine_impl == "auto":
+            return metal.refine(img, self.refine, self.mps_kernels)
+        return refined(img, self.refine, self.refine_impl, self.training)
 
 
 class TiTok(nn.Module):
     def __init__(self, c: AEConfig):
         super().__init__()
+        if c.num_reads < 0 or c.num_reads > c.depth or (c.num_reads and c.depth < 2):
+            raise ValueError("--num-reads must be between 0 and --depth; cross-attention needs --depth >= 2")
         if c.patch_size < 1 or c.spatial_width < 0:
             raise ValueError("--patch-size must be positive and --spatial-width cannot be negative")
         if c.enc_registers < 0 or c.dec_registers < 0:
@@ -412,7 +498,7 @@ class TiTok(nn.Module):
                 raise ValueError("--moe-shared, --moe-aux and --moe-expert-mult cannot be negative, and --moe-first-dense must be below --depth")
         self.channels = len(c.levels) if c.quantizer == "fsq" else c.latent_dim
         self.encoder = Encoder(c, self.channels)
-        self.bottleneck = Bottleneck(c.quantizer, tuple(c.levels))
+        self.bottleneck = Bottleneck(c.quantizer, tuple(c.levels), c.mps_kernels)
         self.decoder = Decoder(c, self.channels)
 
     def encode(self, x: torch.Tensor, stats: list | None = None) -> torch.Tensor:
@@ -515,6 +601,8 @@ def build_optimizer(net: nn.Module, c: AEConfig, extra: list[nn.Parameter] = ())
     if not muon:
         return adamw
     muon_cls, impl = muon_class(c.muon_impl)
+    if impl == "batched" and metal.enabled(c.mps_kernels, muon[0]):
+        muon_cls, impl = metal.MetalMuon, "metal"
     matrices = muon_cls(muon, lr=c.muon_lr or c.lr, weight_decay=c.weight_decay, momentum=c.muon_momentum, adjust_lr_fn="match_rms_adamw")
     print(f"Muon ({impl}): {sum(p.numel() for p in muon) / 1e6:.2f}M parameters in {len(muon)} matrices; AdamW: {sum(p.numel() for g in groups for p in g['params']) / 1e6:.2f}M")
     return JointOptimizer([matrices, adamw])
@@ -546,6 +634,8 @@ class LitAE(L.LightningModule):
         if stage != "fit":
             return
         c = self.cfg
+        if c.compile and c.mps_kernels != "off" and self.device.type == "mps":
+            raise ValueError("--mps-kernels auto/fused needs --no-compile on MPS")
         if c.init:  # at fit time only, so loading a checkpoint for evaluation does not need the file it was started from
             state = torch.load(c.init, map_location="cpu", weights_only=False)["state_dict"]
             loaded = {k.removeprefix("net."): v for k, v in state.items() if k.startswith("net.")}
@@ -594,10 +684,14 @@ class LitAE(L.LightningModule):
         routed = bool(c.moe_experts) and c.moe_routing == "token"  # only token routing has a router to balance
         if routed:
             recon, balance, imbalance = self.net(x, moe_stats=True)
+        else:
+            recon = self.net(x)
+        if metal.enabled(c.mps_kernels, recon):
+            l1 = metal.l1(recon, x)  # reads the bf16 output directly
             recon = recon.float()
         else:
-            recon = self.net(x).float()
-        l1 = F.l1_loss(recon, x)
+            recon = recon.float()
+            l1 = F.l1_loss(recon, x)
         loss = c.l1_weight * l1
         logs = {"train/l1": l1}
         if routed:

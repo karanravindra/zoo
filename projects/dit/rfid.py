@@ -33,16 +33,20 @@ class Inception:
 
 
 class FeatureStats:
-    """Running mean and covariance of feature vectors, kept on the device in float64."""
+    """Running mean and covariance of feature vectors, kept in float64 on the device (on the CPU for MPS, which has no
+    float64: the statistics are small, so it costs little)."""
 
     def __init__(self, device, dim: int = FEATURE_DIM):
+        device = torch.device(device)
+        if device.type == "mps":
+            device = torch.device("cpu")
         self.n = 0
         self.sum = torch.zeros(dim, dtype=torch.float64, device=device)
         self.outer = torch.zeros(dim, dim, dtype=torch.float64, device=device)
         self._root: torch.Tensor | None = None
 
     def update(self, feats: torch.Tensor) -> None:
-        f = feats.double()
+        f = feats.to(self.sum.device).double()
         self.n += len(f)
         self.sum += f.sum(0)
         self.outer += f.T @ f

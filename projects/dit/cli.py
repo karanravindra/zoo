@@ -88,7 +88,7 @@ def rfid(cfg: RFIDConfig) -> None:
         missing = set(cfg.runs) - {d.name for d in dirs}
         if missing:
             raise SystemExit(f"no ae run with id {sorted(missing)} under {RUNS_ROOT}")
-    autocast = torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda")  # Lightning's bf16-mixed wraps `test_step`: the same precision, so these numbers match the ones `ae` logs (SSIM notably: the net's bf16 output rounding costs it)
+    autocast = torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda")  # Lightning's bf16-mixed wraps `test_step`: the same precision, so these numbers match the ones `ae` logs (the net's bf16 output rounding costs a little SSIM; `ssim` itself is always fp32)
     inception, real, results = Inception(device), {}, []
     for d in dirs:
         meta = json.loads((d / "config.json").read_text())
