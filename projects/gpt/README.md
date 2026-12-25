@@ -169,6 +169,109 @@ tokens per parameter. `--resume` restores training state and data order; restart
 checkpoint returns the LR to the configured peak before the new branch's cooldown. These are
 study branches, not evidence of an improvement.
 
+### Synthetic training-step profiling
+
+`profile_training.py` is an opt-in CUDA-only synthetic benchmark, not an end-to-end training run. For example:
+
+```bash
+uv run --group gpt projects/gpt/profile_training.py --run
+uv run --group gpt projects/gpt/profile_training.py --run --model.fast-doc-mask --model.fast-ema --trace-steps 3 --trace-path /tmp/opencode/gpt-trace.json
+uv run --group gpt projects/gpt/profile_training.py --run --fast-norm
+uv run --group gpt projects/gpt/profile_training.py --run --model.no-compile
+```
+
+The default model uses 12 layers, context 2048, document masking and tensorwise FP8; use `--model.*` flags
+to change it (for example `--model.fp8 off`). It times synchronized windows after warmup on a fixed pool
+of synthetic GPU-resident batches and reports timing, memory, config and environment as JSON. It excludes
+the data loader, Lightning loop, logging, validation and checkpoints; its geometric synthetic document
+lengths are not a corpus distribution. A trace is captured separately after timing and must use a new path.
+The reported compile and CUDA graph fields are requests, not proof of replay or kernel selection; inspect the
+trace. Profiling executes optimizer steps on random weights and requires explicit `--run`.
+`--fast-norm` installs experimental training RMSNorms before compilation; this CUDA synthetic benchmark
+does not establish end-to-end training speed or corpus behavior. `--model.no-compile` is the eager
+network control.
+
+For a serial batch sweep, use a fresh output directory. Omit `--run` to print the commands.
+
+```bash
+uv run --no-sync --group gpt projects/gpt/benchmark_training.py --run --batches 8 12 16 20 32 --ablations --telemetry --output runs/gpt/l12-profile
+uv run --no-sync --group gpt projects/gpt/profile_training.py --run --model.loss cce --steps-per-window 6 --trace-steps 2 --trace-path runs/gpt/l12-trace.json
+```
+
+Each case starts a new process, including after CUDA OOM. `report.jsonl` records status, measured
+optimizer steps and tokens, medians, memory and the whole steps that fit `--budget` tokens (default
+2.5B, before validation-interval rounding or corpus limits). The budget is a projection. Each batch
+uses **one** micro-batch per step, so the number of tokens per update changes. `--ablations` adds
+individual batch-8 comparisons and fused AdamW at batch 16. `--fused-adamw` selects the PyTorch fused backend in this harness
+after manual gradient clipping; Lightning's mixed-precision clipping path needs separate verification.
+The profiler reports Unix timestamps for aligning telemetry, Dynamo counters during timing, and
+for `.json` traces the union of CUDA kernel intervals from first kernel start through last kernel end.
+This fraction measures gaps in GPU work; it cannot tell how fully each kernel uses the SMs.
+On a single-GPU host, `--telemetry` samples `nvidia-smi` every 250 ms and reports the process
+and timed-window means separately. Samples can overlap because the driver averages internally.
+
+Local measurement (RTX 5070 Ti 16 GB, 300 W, torch 2.15.0+cu132, torchao 0.18.0, Triton 3.9.0,
+CCE 25.9.3): 125,848,320 parameters, compiled FP8, CCE, AdamW, gradient clipping and EMA 0.999.
+Ten untimed warmup steps, then five windows of six optimizer steps each. Memory is peak PyTorch
+**reserved** memory during timing; live allocations alone miss CUDA graph pool capacity.
+
+| Sequences | Tokens/step | Median ms/step | Tokens/s | Reserved GiB | Steps in 2.5B tokens |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 16,384 | 144.72 | 113,214 | 7.38 | 152,587 |
+| 12 | 24,576 | 215.30 | 114,148 | 9.85 | 101,725 |
+| 16 | 32,768 | 277.71 | 117,994 | 12.26 | 76,293 |
+| 20 | 40,960 | 340.99 | 120,121 | 14.72 | 61,035 |
+| 32 | 65,536 | OOM in warmup | — | — | 38,146 |
+
+At batch 16 setup and warmup took 60.1 s, versus 8.34 s of timed steps. Utilization averaged
+18.6% across the process and 99.7% over the 33 timed samples. A separate two-step batch-8 trace
+showed four CUDA graph launches, with kernels active for 99.35% of their span. Per step, the
+two main FlexAttention kernels totaled 19.22 ms, CCE forward/backward 15.96 ms and the AdamW
+GPU annotation averaged 13.08 ms. This only diagnoses steady synthetic steps.
+
+At batch 8, fused AdamW saved 8.01 ms/step (136.71 ms, 119,844 tokens/s, +5.9%).
+At batch 16 it took 269.66 ms (121,517 tokens/s, +3.0%, 11.94 GiB reserved).
+The individual fast EMA (144.96 ms, 113,022 tokens/s) and fast document mask (146.77 ms,
+111,628 tokens/s) trials showed no speedup. Switching the block linears from FP8 to BF16
+gave 203.09 ms/step (80,674 tokens/s). Each is one process with the same timing protocol;
+small differences can reflect run-to-run variation. No training-quality comparison was made.
+
+The current user-measured synthetic L12 baseline was **144.802 ms/step, 113,147 tokens/s** versus
+**161.062 ms/step, 101,725 tokens/s** with fast norm, fast document mask and fast EMA combined.
+Both used a compiled network, CCE and FP8. This measurement favors the baseline on that setup, not
+necessarily others; it is not a training-quality comparison. Keep defaults until individual ablations
+and target-workload measurements support a change.
+
+`sweeps/architecture.sh` prints reproducible profiler commands without executing them by default:
+
+```bash
+bash projects/gpt/sweeps/architecture.sh --fast-norm --fast-doc-mask --fast-ema --fast-combined
+bash projects/gpt/sweeps/architecture.sh --run --kernels --out /tmp/opencode/gpt-kernels-1
+bash projects/gpt/sweeps/architecture.sh --all
+bash projects/gpt/sweeps/architecture.sh --run --mla --local --out /tmp/opencode/gpt-architecture-1
+bash projects/gpt/sweeps/architecture.sh --run --value-embeddings --out /tmp/opencode/gpt-value-embeddings-1
+bash projects/gpt/sweeps/architecture.sh --run --large-batch --large-micro --out /tmp/opencode/gpt-large-batch-1
+```
+
+Use `--help` for individual cells; each selection includes the MHA baseline. `--kernels` selects
+the three individual fast paths and their combination. `--all` excludes the explicitly selected
+`--moe` and `--mhc` cells: both are full L12 models and may require substantial GPU memory.
+Other cells vary attention, local/global layers 4,8,12, QK normalization, gate,
+16 prefix registers or 4 registers every 128 positions, value residual, value embeddings, n-grams,
+smear, delta-net layers, or batch size. The batch cell halves the micro-batch while keeping the global batch fixed,
+so it introduces two-micro-batch gradient accumulation compared with the baseline's single
+8-sequence micro-batch. `--large-batch` instead doubles the global batch to 32,768 tokens while
+retaining an 8-sequence micro-batch (two accumulated micro-batches); `--large-micro` uses the same
+32,768-token global batch in one 16-sequence micro-batch and can require substantially more memory.
+Neither large-batch cell is selected by `--all`. CUDA graphs are disabled with accumulation to avoid
+overwriting accumulated gradients, so these cells also compare different graph eligibility. The script creates a **new**
+output directory only with `--run`, refuses to reuse one, and writes one stdout JSON file per cell;
+errors remain on stderr and a failed cell stops the sweep. The model's effective sequence length and
+memory requirements can change with registers. The default profiler flags remain unchanged; dry-run
+commands show every override. Compilation and CUDA graph fields report requests, not proof of graph
+replay: use a separately captured trace to verify it. These are synthetic optimizer steps, not a
+training run or a substitute for corpus-based evaluation.
+
 ### Corpus manifests and new training stages
 
 `corpus_manifest.py` freezes the encoded artifacts and checks conservative one-pass mixture capacity.
