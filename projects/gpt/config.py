@@ -12,6 +12,7 @@ from zoo.training import RunConfig
 
 Task = Literal["val", "wikitext", "pg19", "blimp", "arc_easy", "arc_challenge", "mmlu", "hellaswag", "piqa", "sciq", "lambada", "copa", "winogrande", "story_cloze", "cbt_cn", "cbt_ne", "lama", "synth_kv", "synth_copy", "synth_repetition", "synth_loop", "synth_fact", "synth_lambada"]
 ALL_TASKS: tuple[str, ...] = get_args(Task)  # the evaluation suite (`evals.py`)
+CORE_TASKS: tuple[Task, ...] = ("lambada", "blimp", "arc_easy", "arc_challenge", "hellaswag", "piqa", "sciq", "winogrande")
 QUICK_TASKS: tuple[str, ...] = ("val", "wikitext", "pg19", "blimp", "hellaswag", "piqa", "sciq", "lambada")  # what `eval --quick` scores: the tasks that move for a 100M model
 LR_REF_DIM = 256  # the width that `lr` is the peak for when `lr_width_exp` is set
 VAL_ALIGN = 64  # the validation set is a multiple of this many windows, so every micro-batch size up to it divides it
@@ -301,7 +302,7 @@ class EvalConfig:
     hf_vocab: int = 4096  # ... at this size,
     hf_source: str = "fineweb-edu"  # ... of this source
     hf_block: int = 2048  # context window the --hf models are scored with (capped at the model's own)
-    tasks: tuple[Task, ...] = ()  # () = every task, or val and blimp for a TinyStories model; val = the corpus's own validation split, sliced
+    tasks: tuple[Task | Literal["core"], ...] = ()  # core = eight standard benchmarks including LAMBADA and BLiMP; () = all available tasks
     limit: int = 0  # > 0: only this many items per task (per paradigm for blimp), for a quick check; lambada always scores all of its passages
     limit_tokens: int = 0  # > 0: the loss sets (val, wikitext, pg19) score only this many tokens
     pg19_chars: int = 40_000  # characters of each of the 100 test books (from the middle) in the pg19 set: about 1M tokens
@@ -317,6 +318,8 @@ class EvalConfig:
     quick: bool = False  # a fast check: 500 items per task (--limit; lambada in full), 2M tokens of each loss set (--limit-tokens), and val, wikitext, pg19, blimp, hellaswag, piqa, sciq, lambada (--tasks), each only where not given. Saved apart from a full evaluation, never logged to W&B
 
     def __post_init__(self) -> None:
+        if "core" in self.tasks:
+            self.tasks = tuple(dict.fromkeys(t for task in self.tasks for t in (CORE_TASKS if task == "core" else (task,))))
         if self.quick:
             self.limit = self.limit or 500
             self.limit_tokens = self.limit_tokens or 2_000_000
@@ -414,6 +417,21 @@ class ReaderEvalConfig:
     max_new_tokens: int = 96
     seed: int = 0
     wandb: bool = True
+
+
+@dataclass
+class DiagnosticConfig:
+    """Run the offline diagnostic development suite on one checkpoint."""
+
+    ckpt: Path  # checkpoint file
+    mode: Literal["base", "chat"] = "chat"  # prompt formatting
+    tier: Literal["smoke", "quick", "full"] = "quick"
+    seed: int = 0
+    batch_size: int = 8
+    max_new_tokens: int = 96
+    device: Literal["auto", "cpu", "cuda", "mps"] = "auto"
+    reference: Path | None = None  # completed diagnostic results directory
+    output: Path | None = None  # new results directory; default is a unique directory under the run
 
 
 @dataclass

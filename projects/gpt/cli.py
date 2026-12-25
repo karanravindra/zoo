@@ -34,7 +34,7 @@ import numpy as np
 import torch
 import tyro
 from config import (
-    BaselineConfig, ChatConfig, ChatEvalConfig, Config, DescribeConfig, DownloadConfig, EncodeConfig, EvalConfig, GRPOConfig, PrepareEvalsConfig,
+    BaselineConfig, ChatConfig, ChatEvalConfig, Config, DescribeConfig, DiagnosticConfig, DownloadConfig, EncodeConfig, EvalConfig, GRPOConfig, PrepareEvalsConfig,
     PrepareSFTConfig, ReaderEvalConfig, ReaderSFTConfig, SampleConfig, SFTConfig, SynthConfig, TokenizerConfig, WorkspaceConfig,
 )
 from data import consumed, corpus_root, load_meta, load_tokenizer, tokens_dir
@@ -214,6 +214,7 @@ Command = (
     | Annotated[GRPOConfig, tyro.conf.subcommand("grpo")]
     | Annotated[ChatConfig, tyro.conf.subcommand("chat")]
     | Annotated[ChatEvalConfig, tyro.conf.subcommand("chat-eval")]
+    | Annotated[DiagnosticConfig, tyro.conf.subcommand("diagnostic")]
     | Annotated[DescribeConfig, tyro.conf.subcommand("describe")]
     | Annotated[SampleConfig, tyro.conf.subcommand("sample")]
     | Annotated[PrepareEvalsConfig, tyro.conf.subcommand("prepare-evals")]
@@ -268,6 +269,10 @@ def main(cmd: Command) -> None:
             from chat_eval import run_chat_eval
 
             run_chat_eval(cmd)
+        case DiagnosticConfig():
+            from diagnostics import run_diagnostics
+
+            run_diagnostics(cmd)
         case SampleConfig():
             sample(cmd)
         case SynthConfig():

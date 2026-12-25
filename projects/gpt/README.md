@@ -130,10 +130,36 @@ Notes:
 
 ## Evaluation
 
+### Offline development diagnostics
+
+`diagnostic` probes question, evidence and order pairs at `--tier smoke`, `quick` (default), or `full`.
+The full tier has 2,304 distinct retrieval scenarios, each containing question, evidence and order pairs.
+The scenarios share templates, so they are not necessarily statistically independent. These are development
+diagnostics, not a final test: uncertainty is conditional on the template families, and generated
+histories and gold histories measure different conditions. Inspect individual responses as well as
+aggregate scores; do not infer general performance from these synthetic cases.
+
+```bash
+uv run --no-sync projects/gpt/cli.py diagnostic --ckpt runs/gpt/<run-id>/checkpoints/last.ckpt --mode chat --tier quick
+uv run --no-sync projects/gpt/cli.py diagnostic --ckpt runs/gpt/<other-run>/checkpoints/last.ckpt --mode chat --tier quick --reference runs/gpt/<run-id>/diagnostics/<result-dir>
+```
+
+`--mode base` uses base-model formatting; use the same mode, tier, seed, batch size, generation
+budget and device for a reference comparison. `--device` accepts `auto`, `cpu`, `cuda`, or `mps`;
+`--max-new-tokens` defaults to 96. Each invocation writes a new directory under the checkpoint's
+run `diagnostics/`, or to a new explicit `--output` directory. It never changes a previous result,
+run configuration, or W&B. `scenarios.jsonl`, `rows.jsonl`, `summary.json`, `report.md`, and
+`manifest.json` record the cases, responses, summary and SHA-256 provenance, including the diagnostic,
+model loading, chat formatting, evaluation and scoring source files. Reference comparisons
+require matching scenario, settings and code identities, verify saved artifact hashes and re-hash the
+reference checkpoint; retain that checkpoint at its recorded path. A failed write may leave an
+incomplete directory without a manifest, which cannot be used as a reference.
+
 `prepare-evals` fetches what the HF cache lacks (WikiText, PG-19, MMLU, and the sets added later: COPA, Winogrande, StoryCloze, CBT and LAMA, which is 116 MB) and, for FineWeb-Edu, saves the
 validation documents' URL and edu score to `raw/fineweb-edu/validation/docs.json`. For cache-only scoring, set
 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Use `--no-wandb` to skip publishing results.
 
+- `eval runs/gpt/<id> --tasks core --skip-saved` (or `EVAL=core` in a sweep) selects LAMBADA, BLiMP, ARC-Easy, ARC-Challenge, HellaSwag, PIQA, SciQ and WinoGrande. Add `val` after `core` for corpus BPB. This uses the standard benchmark splits, including test data for LAMBADA, ARC and SciQ. Reserve it for selected checkpoints. The historical six-task SWA validation mean used validation splits and omitted LAMBADA and BLiMP; keep it separate.
 - `--quick` is a fast check: 500 items per task (LAMBADA's 5,153 passages in full: it is the signal runs are compared by, and costs about a second), 2M tokens of each loss set, and val, wikitext, pg19, blimp, hellaswag, piqa, sciq and lambada (each only where the flag is not given). It is saved apart from a full evaluation and never logged to W&B. `--limit` takes the first N items of a task in file order, not a random sample, so a quick accuracy describes those items: on the 42M models the first 500 hellaswag items score about 0.10 above the full set (acc_norm 0.38 against 0.28). Compare models on the same quick suite, but do not read its accuracies as a task's level; the loss sets, LAMBADA and BLiMP agree with the full run to within noise.
 - The task data load once per process and are shared by every checkpoint of a call: the multiple-choice, BLiMP and LAMBADA sets are read straight from the Arrow files of the `datasets` cache (`hf_dataset`: about 1 ms a set instead of 0.4-0.9 s through `load_dataset`, and `datasets` is never imported; a set with no single cached copy, or a `+` split, falls back to `load_dataset`), the window plans are cached per tokenizer, the next checkpoint's hash is computed while the current one is scored, and a background thread builds the encodings and window plans of the later tasks (`prepare_task`, into the same cache, which builds each key once) while the GPU scores the first.
 - `--skip-saved` loads the tasks already saved for this checkpoint and these settings instead of scoring them again (a vocabulary sweep's second pass, or a crash half way through the suite, costs a few seconds); it cannot notice a change to the scoring code, so leave it off after one.

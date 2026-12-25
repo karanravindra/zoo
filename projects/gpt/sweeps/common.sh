@@ -1,7 +1,8 @@
 # Shared by the sweeps (`. "$(dirname "$0")/common.sh"`, run from the repo root).
 #
 # Every finished run is scored on the quick evaluation suite (`cli.py eval --quick`: about a minute, saved in <run>/eval/, not logged to
-# W&B). EVAL=full scores the full suite instead (logged to W&B), EVAL=off skips it. DRY=1 prints the commands.
+# W&B). EVAL=core selects the eight standard benchmarks, EVAL=full the full suite (both logged to W&B).
+# EVAL=off skips evaluation. DRY=1 prints the commands.
 EVAL=${EVAL:-quick}
 RUNS=${ZOO_RUNS_ROOT:-runs}/gpt
 
@@ -20,8 +21,9 @@ evaluate() {
     case "$EVAL" in
         off) return ;;
         quick) args="--quick" ;;
+        core) args="--tasks core --skip-saved" ;;
         full) args="" ;;
-        *) echo "EVAL must be quick, full or off, not $EVAL" >&2; return ;;
+        *) echo "EVAL must be quick, core, full or off, not $EVAL" >&2; return ;;
     esac
     if [ -n "$DRY" ]; then
         echo "uv run projects/gpt/cli.py eval <run folder of $1> $args"

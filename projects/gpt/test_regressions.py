@@ -1003,6 +1003,13 @@ class ImportCostTests(unittest.TestCase):
 
 
 class ValScheduleTests(unittest.TestCase):
+    def test_core_tasks(self):
+        from config import CORE_TASKS
+
+        self.assertEqual(set(CORE_TASKS), {"lambada", "blimp", "arc_easy", "arc_challenge", "hellaswag", "piqa", "sciq", "winogrande"})
+        self.assertEqual(EvalConfig(tasks=("core", "blimp", "val")).tasks, (*CORE_TASKS, "val"))
+        self.assertEqual(EvalConfig(tasks=("core",), quick=True).tasks, CORE_TASKS)
+
     def cfg(self, **kw) -> Config:
         return Config(**({"vocab_size": 32, "dim": 16, "head_dim": 8, "n_layers": 2, "block_size": 16, "eot_id": 1, "multiple_of": 8, "val_every": 10, "val_growth": 0.5, "max_steps": 100} | kw))
 
