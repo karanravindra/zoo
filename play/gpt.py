@@ -120,14 +120,17 @@ def get_batch(ids, rng, device):
 
 
 def loss_fn(model, x, y):
-    return F.cross_entropy(model(x).flatten(0, 1), y.flatten())
+    with torch.autocast(x.device.type, dtype=torch.bfloat16):  # the weights stay fp32
+        logits = model(x)
+    return F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
 
 
 @torch.no_grad()
 def generate(model, idx, new_tokens):
     for _ in range(new_tokens):
-        logits = model(idx[:, -CONTEXT:])[:, -1]  # positions stop at CONTEXT
-        next_id = torch.multinomial(logits.softmax(dim=-1), 1)
+        with torch.autocast(idx.device.type, dtype=torch.bfloat16):
+            logits = model(idx[:, -CONTEXT:])[:, -1]  # positions stop at CONTEXT
+        next_id = torch.multinomial(logits.float().softmax(dim=-1), 1)
         idx = torch.cat([idx, next_id], dim=1)
     return idx
 

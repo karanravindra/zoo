@@ -99,7 +99,9 @@ def load_data(device):
 @torch.no_grad()
 def evaluate(model, x, y):
     model.eval()
-    logits = torch.cat([model(chunk) for chunk in x.split(BATCH)])
+    with torch.autocast(x.device.type, dtype=torch.bfloat16):
+        logits = torch.cat([model(chunk) for chunk in x.split(BATCH)])
+    logits = logits.float()  # the loss in fp32
     model.train()
     return F.cross_entropy(logits, y).item(), (logits.argmax(1) == y).float().mean().item()
 
@@ -152,7 +154,9 @@ def main():
     losses = []
     for step in range(1, STEPS + 1):
         idx = torch.randint(len(train_x), (BATCH,), generator=batch_rng).to(device)
-        loss = F.cross_entropy(model(train_x[idx]), train_y[idx])
+        with torch.autocast(device, dtype=torch.bfloat16):  # the weights stay fp32
+            logits = model(train_x[idx])
+        loss = F.cross_entropy(logits.float(), train_y[idx])
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
